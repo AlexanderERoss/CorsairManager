@@ -197,3 +197,37 @@ The Corsair Scimitar RGB Elite mouse (`1B1C:1BE3`) has no open-source OpenRGB
 protocol implementation for this exact revision — `corsair_settings.py`
 shows this explicitly rather than pretending to control it. Reverse-engineering
 its USB protocol (e.g. from iCUE on Windows) is deferred future work.
+
+## Known Security Risks
+
+### Pre-existing off-by-one in upstream packet-size negotiation
+
+In `CorsairPeripheralV2Controller`'s constructor
+(`Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Controller.cpp`),
+`pkt_sze` is derived from a capability-probe read:
+
+```cpp
+uint16_t result = hid_read_timeout(dev, buffer, CORSAIR_V2_PACKET_SIZE, CORSAIR_V2_TIMEOUT);
+result++;
+pkt_sze = std::max(result, (uint16_t)CORSAIR_V2_WRITE_SIZE);
+```
+
+If a device responds with exactly 1024 bytes to this probe, `result++` pushes
+`pkt_sze` to 1025 — one byte larger than the `buffer[CORSAIR_V2_PACKET_SIZE]`
+(1024-byte) stack arrays used later in `SetLEDs()` and `ClearPacketBuffer()`,
+allowing a 1-byte stack overflow.
+
+Pre-existing upstream code, not introduced by the K70 OM patch — the OM
+patch sidesteps it by forcing `pkt_sze = CORSAIR_V2_PACKET_SIZE`
+unconditionally for PID `0x1BC6`. It would only affect a device claiming a
+*different* PID in the same "Corsair V2 Peripheral" family (e.g. `0x1BC4`),
+still compiled into this build.
+
+**Risk is low**: udev grants access by VID/PID match, not cryptographic
+identity, so a spoofed device is required — the same trust model as every
+udev rule on Linux. The overflow is 1 byte, the binary ships with a stack
+canary, full RELRO, and PIE (crash, not RCE, in the realistic case), and even
+a worst-case crash lands in the sandboxed `corsairmanager` account (no sudo,
+no capabilities, no I2C access, writes restricted to
+`/var/lib/corsairmanager`, loopback-only network — see "Security isolation"
+above). Not fixed here; flagged for anyone extending this protocol family.
