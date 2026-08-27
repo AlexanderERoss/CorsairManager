@@ -5,6 +5,54 @@ Linux RGB control for the **Corsair K70 RGB PRO Optical-Mechanical** keyboard
 open-source OpenRGB implementation. This project adds that support and
 provides a small desktop app to drive it.
 
+## Installation
+
+From-source install — this repo ships no vendored OpenRGB source tree and no
+prebuilt binary; it clones upstream OpenRGB fresh at the pinned commit and
+applies this project's two local patches on top.
+
+```bash
+# 1. System prerequisites (build toolchain + runtime)
+sudo apt update
+sudo apt install -y build-essential qt6-base-dev qt6-base-dev-tools qt6-svg-dev \
+    qt6-tools-dev libusb-1.0-0-dev libhidapi-dev pkg-config qmake6 libmbedtls-dev \
+    python3-tk git
+
+# 2. Clone this project
+git clone <your-repo-url> CorsairSettings
+cd CorsairSettings
+
+# 3. Clone upstream OpenRGB at the exact pinned commit (see setup/openrgb-source/PROVENANCE.md)
+git clone https://gitlab.com/CalcProgrammer1/OpenRGB.git setup/openrgb-source
+cd setup/openrgb-source
+git checkout 49e16871414b2fbe2d169f90c74b01d59ef4165f
+
+# 4. Apply this project's two local patches, in order
+git apply ../openrgb_k70_om_patch.diff
+git apply ../openrgb_headless_pluginlist_crash_fix.diff
+
+# 5. Build
+qmake6 OpenRGB.pro
+make -j"$(nproc)"
+
+# 6. Put the built binary where the installer script expects to find it
+cp openrgb ../openrgb-corsairmanager
+cd ../..
+
+# 7. Install the service, udev rule, and isolated system account
+setup/setup_corsairmanager.sh
+
+# 8. Replug the keyboard so the new udev rule actually applies to it
+#    (skip if it wasn't plugged in yet)
+
+# 9. Python side
+python3 -m venv .venv
+.venv/bin/pip install openrgb-python
+
+# 10. Run it
+.venv/bin/python3 corsair_settings.py
+```
+
 ## Why this exists
 
 Corsair's K70 RGB PRO Optical-Mechanical shares its lighting protocol with
@@ -55,11 +103,12 @@ over that loopback TCP socket.
 
 ### The patched OpenRGB build
 
-Source lives in `setup/openrgb-source/`, a full copy of upstream OpenRGB at
-a pinned commit (see `setup/openrgb-source/PROVENANCE.md`) with two local
-patches on top: `setup/openrgb_k70_om_patch.diff` (K70 OM device support)
-and `setup/openrgb_headless_pluginlist_crash_fix.diff` (unrelated crash fix,
-see below).
+Built from a full copy of upstream OpenRGB at a pinned commit (cloned into
+`setup/openrgb-source/` per the Installation steps above; see
+`setup/openrgb-source/PROVENANCE.md` once cloned) with two local patches on
+top: `setup/openrgb_k70_om_patch.diff` (K70 OM device support) and
+`setup/openrgb_headless_pluginlist_crash_fix.diff` (unrelated crash fix, see
+below).
 
 1. **Device registration** — adds PID `0x1BC6` to the Corsair V2 device table
    with the same HID detector, zone layout, and keymap as the K70 RGB PRO,
@@ -76,9 +125,11 @@ see below).
    light correctly, per-key colors map to the right physical keys, and
    live animated effects (Direct mode) run smoothly.
 
-The built binary is checked into `setup/openrgb-corsairmanager` (what
-`setup_corsairmanager.sh` installs) so it isn't an opaque blob — the source
-that produced it sits right next to it.
+The build output lands at `setup/openrgb-corsairmanager` (what
+`setup_corsairmanager.sh` installs). Neither that binary nor the
+`setup/openrgb-source/` tree it's built from is committed to this repo
+(both are gitignored) — the two patch files above are the source of truth,
+and the Installation steps rebuild the binary fresh from them.
 
 ### Headless server plugin-list crash fix
 
@@ -124,47 +175,19 @@ Shift, Backspace, Tab, Caps Lock, etc.), that:
 | `~/.config/corsairsettings/keyboard_colors.json` | The live/current per-key layout, auto-saved on every change. |
 | `~/.config/corsairsettings/profiles.json` | Named, user-saved layouts, managed via the Profiles menu. |
 
-## Setup
-
-Prerequisites (see `setup/openrgb-source/Documentation/Compiling.md` for the
-full upstream list): Qt6 dev packages, `libhidapi-dev`, `libusb-1.0-0-dev`,
-`qmake6`, a C++17 toolchain.
-
-```bash
-# Install the service, udev rule, and dedicated system account:
-setup/setup_corsairmanager.sh
-
-# Python side (already set up in .venv/ if present):
-python3 -m venv .venv
-.venv/bin/pip install openrgb-python
-
-# Run the control panel:
-.venv/bin/python3 corsair_settings.py
-```
-
-To rebuild OpenRGB from source after changing the patch:
-
-```bash
-cd setup/openrgb-source
-qmake6 OpenRGB.pro && make -j"$(nproc)"
-cp openrgb ../openrgb-corsairmanager        # keep the checked-in copy in sync
-sudo install -m 755 openrgb /usr/local/bin/openrgb-corsairmanager
-sudo systemctl restart openrgb-corsairmanager
-```
-
 ## Repository layout
 
 ```
 corsair_settings.py                    Tkinter control panel (this is the app you run)
 setup/
   setup_corsairmanager.sh              Idempotent installer for the service/user/udev rule
-  openrgb-corsairmanager               Built binary (installed by the script above)
+  openrgb-corsairmanager               Built binary (gitignored; produced by Installation step 6)
   openrgb-corsairmanager.service       systemd unit (hardened, isolated account)
   62-corsair-corsairmanager.rules      udev rule (interface-1-only access)
   openrgb_k70_om_patch.diff            K70 OM device-support patch against upstream OpenRGB
   openrgb_headless_pluginlist_crash_fix.diff  Headless SDK-server crash fix (unrelated to K70 OM)
-  openrgb-source/                      Full OpenRGB source tree the binary was built from
-    PROVENANCE.md                      Exact upstream commit + patch history
+  openrgb-source/                      Upstream OpenRGB source (gitignored; cloned by Installation step 3)
+    PROVENANCE.md                      Exact upstream commit + patch history (present once cloned)
 system_changes.txt                     Log of every change made to the host system
 ```
 
