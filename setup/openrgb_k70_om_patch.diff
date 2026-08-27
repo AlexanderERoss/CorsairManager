@@ -1,0 +1,103 @@
+diff --git a/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2ControllerDetect.cpp b/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2ControllerDetect.cpp
+index 971e8db..34b5b5a 100644
+--- a/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2ControllerDetect.cpp
++++ b/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2ControllerDetect.cpp
+@@ -100,6 +100,7 @@ REGISTER_HID_DETECTOR_IP("Corsair K70 Core RGB TKL",                DetectCorsai
+ 
+ REGISTER_HID_DETECTOR_IP("Corsair K70 RGB PRO",                     DetectCorsairV2HardwareControllers, CORSAIR_VID,    CORSAIR_K70_RGB_PRO_PID,                1,  0xFF42);
+ REGISTER_HID_DETECTOR_IP("Corsair K70 RGB PRO V2",                  DetectCorsairV2HardwareControllers, CORSAIR_VID,    CORSAIR_K70_RGB_PRO_V2_PID,             1,  0xFF42);
++REGISTER_HID_DETECTOR_IP("Corsair K70 RGB PRO Optical-Mechanical",  DetectCorsairV2HardwareControllers, CORSAIR_VID,    CORSAIR_K70_RGB_PRO_OM_PID,             1,  0xFF42);
+ REGISTER_HID_DETECTOR_IP("Corsair K70 RGB TKL",                     DetectCorsairV2HardwareControllers, CORSAIR_VID,    CORSAIR_K70_RGB_TKL_PID,                1,  0xFF42);
+ REGISTER_HID_DETECTOR_IP("Corsair K70 RGB TKL Champion Series",     DetectCorsairV2HardwareControllers, CORSAIR_VID,    CORSAIR_K70_RGB_TKL_CS_PID,             1,  0xFF42);
+ REGISTER_HID_DETECTOR_IP("Corsair K95 RGB PLATINUM XT",             DetectCorsairV2HardwareControllers, CORSAIR_VID,    CORSAIR_K95_PLATINUM_XT_PID,            1,  0xFF42);
+diff --git a/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Devices.cpp b/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Devices.cpp
+index 434f976..4d00418 100644
+--- a/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Devices.cpp
++++ b/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Devices.cpp
+@@ -1131,6 +1131,34 @@ static const corsair_v2_device k70_rgb_pro_v2_device =
+         &corsair_k70_pro_layout
+ };
+ 
++/*-------------------------------------------------------------*\
++|  Corsair K70 RGB Pro Optical-Mechanical 1B1C:1BC6              |
++|  (unofficial: confirmed via real HID report descriptor that   |
++|   interface 1 usage page is 0xFF42, matching this V2 family;  |
++|   reuses k70_rgb_pro_zone/layout since RGB lighting protocol   |
++|   is independent of switch technology)                        |
++|                                                               |
++|  Zone "Keyboard"                                              |
++|       Matrix                                                  |
++|       6 Rows, 21 Columns                                      |
++\*-------------------------------------------------------------*/
++static const corsair_v2_device k70_rgb_pro_om_device =
++    {
++        CORSAIR_K70_RGB_PRO_OM_PID,
++        DEVICE_TYPE_KEYBOARD,
++        7,
++        21,
++        {
++            &k70_rgb_pro_zone,
++            nullptr,
++            nullptr,
++            nullptr,
++            nullptr,
++            nullptr
++        },
++        &corsair_k70_pro_layout
++};
++
+ /*-------------------------------------------------------------*\
+ |   Corsair K95 RGB PLATINUM XT 1B1C:1B89                       |
+ |                                                               |
+@@ -1567,6 +1595,7 @@ const corsair_v2_device* corsair_v2_device_list_data[] =
+     &k70_core_rgb_tkl_device,
+     &k70_rgb_pro_device,
+     &k70_rgb_pro_v2_device,
++    &k70_rgb_pro_om_device,
+     &k70_rgb_tkl_device,
+     &k70_rgb_tkl_cs_device,
+     &k95_platinum_xt_device,
+diff --git a/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Devices.h b/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Devices.h
+index 0a08b3b..02c335c 100644
+--- a/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Devices.h
++++ b/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Devices.h
+@@ -79,6 +79,7 @@ typedef struct
+ #define CORSAIR_K70_CORE_RGB_TKL_PID                0x2B01
+ #define CORSAIR_K70_RGB_PRO_PID                     0x1BC4
+ #define CORSAIR_K70_RGB_PRO_V2_PID                  0x1BB3
++#define CORSAIR_K70_RGB_PRO_OM_PID                  0x1BC6
+ #define CORSAIR_K70_RGB_TKL_PID                     0x1B73
+ #define CORSAIR_K70_RGB_TKL_CS_PID                  0x1BB9
+ #define CORSAIR_K95_PLATINUM_XT_PID                 0x1B89
+diff --git a/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Controller.cpp b/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Controller.cpp
+index 5b1a2af..7c9e401 100644
+--- a/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Controller.cpp
++++ b/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2Controller.cpp
+@@ -69,7 +69,25 @@ CorsairPeripheralV2Controller::CorsairPeripheralV2Controller(hid_device* dev_h
+     hid_write(dev, buffer, CORSAIR_V2_WRITE_SIZE);
+     uint16_t result = hid_read_timeout(dev, buffer, CORSAIR_V2_PACKET_SIZE, CORSAIR_V2_TIMEOUT);
+     result++;
+     pkt_sze = std::max(result, (uint16_t)CORSAIR_V2_WRITE_SIZE);
+-    LOG_DEBUG("[%s] Packet length set to %d", device_name.c_str(), pkt_sze);
++
++    /*---------------------------------------------------------*\
++    | The K70 RGB Pro OM's firmware doesn't answer the VID       |
++    |   capability probe above within CORSAIR_V2_TIMEOUT, so     |
++    |   pkt_sze silently falls back to the 65-byte minimum.      |
++    |   SetLEDs() then has to split the ~350-400 byte LED        |
++    |   buffer across several BLK_WN continuation packets, and   |
++    |   this firmware only applies the first (BLK_W1) one --     |
++    |   observed as only the lowest-valued ~15 LEDs lighting up. |
++    |   Interface 1's real endpoints report 1024-byte max        |
++    |   packets (confirmed via lsusb), so force that size to     |
++    |   send the whole buffer in a single packet instead.        |
++    \*---------------------------------------------------------*/
++    if(pid == CORSAIR_K70_RGB_PRO_OM_PID)
++    {
++        pkt_sze = CORSAIR_V2_PACKET_SIZE;
++    }
++
++    LOG_DEBUG("[%s] Packet length set to %d", device_name.c_str(), pkt_sze);
+
+     /*---------------------------------------------------------*\
+     | NB: If the device is not found in the device list         |

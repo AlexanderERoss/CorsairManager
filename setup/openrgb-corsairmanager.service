@@ -1,0 +1,21 @@
+[Unit]
+Description=OpenRGB SDK server (Corsair keyboard/mouse control, isolated account)
+After=multi-user.target
+
+[Service]
+Type=simple
+User=corsairmanager
+Group=corsairmanager
+Environment=XDG_CONFIG_HOME=/var/lib/corsairmanager
+ExecStart=/usr/local/bin/openrgb-corsairmanager --server --server-host 127.0.0.1 --server-port 6742 -vv
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/
+ReadWritePaths=/var/lib/corsairmanager
+
+[Install]
+WantedBy=multi-user.target
