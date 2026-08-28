@@ -28,6 +28,7 @@ PROFILES_FILE = CONFIG_DIR / "profiles.json"
 MOUSE_CONFIG_FILE = CONFIG_DIR / "mouse_colors.json"
 MOUSE_PROFILES_FILE = CONFIG_DIR / "mouse_profiles.json"
 MOUSE_MACROS_FILE = CONFIG_DIR / "mouse_macros.json"
+MOUSE_MACRO_PROFILES_FILE = CONFIG_DIR / "mouse_macro_profiles.json"
 
 # The Scimitar's 12-button numberpad grid doesn't surface as standard input
 # events at all (see setup/corsairmousemacros.service) -- it only exists as
@@ -1032,8 +1033,11 @@ class App(tk.Tk):
     def _rebuild_profiles_menu(self):
         self.profiles_menu.delete(2, "end")
 
-        tab = self._active_tab()
-        profiles = tab.profiles if tab is not None else {}
+        if self.active_kind == "macros":
+            profiles = self.macro_profiles
+        else:
+            tab = self._active_tab()
+            profiles = tab.profiles if tab is not None else {}
         if not profiles:
             self.profiles_menu.add_command(label="(no saved profiles)", state="disabled")
             return
@@ -1153,6 +1157,8 @@ class App(tk.Tk):
 
         self.mouse_macros_frame = ttk.Frame(self.mouse_notebook)
         self.macro_store = MacroStore()
+        self.macro_profile_store = ProfileStore(MOUSE_MACRO_PROFILES_FILE)
+        self.macro_profiles = self.macro_profile_store.load()
         self.macro_frame = MacroConfigFrame(self.mouse_macros_frame, on_change=self._on_macros_changed)
         self.macro_frame.pack(padx=10, pady=10, anchor="nw")
         self.macro_frame.load_config(self.macro_store.load())
@@ -1334,6 +1340,9 @@ class App(tk.Tk):
     # ---- profiles --------------------------------------------------
 
     def save_profile(self):
+        if self.active_kind == "macros":
+            self._save_macro_profile()
+            return
         tab = self._active_tab()
         if tab is None:
             self.status_var.set("● Select the Keyboard or Mouse tab to save a profile")
@@ -1358,6 +1367,9 @@ class App(tk.Tk):
                              else f'● Disconnected — saved profile "{name}"')
 
     def delete_profile(self, name):
+        if self.active_kind == "macros":
+            self._delete_macro_profile(name)
+            return
         tab = self._active_tab()
         if name not in tab.profiles:
             return
@@ -1372,6 +1384,9 @@ class App(tk.Tk):
         self.status_var.set(f'● Deleted profile "{name}"')
 
     def load_profile(self, name):
+        if self.active_kind == "macros":
+            self._load_macro_profile(name)
+            return
         tab = self._active_tab()
         profile = tab.profiles.get(name)
         if profile is None:
@@ -1397,6 +1412,57 @@ class App(tk.Tk):
         tab.led_colors = {led.name: rgbcolor_to_hex(c) for led, c in zip(device.leds, colors)}
         tab.persist_colors(self.current_color_hex)
         self.status_var.set(f'● Connected — loaded profile "{name}"')
+
+    # ---- macro profiles --------------------------------------------------
+    # Same Save/Load/Delete pattern as the RGB color profiles above, just
+    # persisting the numberpad's button->action mapping (MacroConfigFrame's
+    # export_config()/load_config()) instead of LED colors -- separate
+    # methods rather than folding into the RGB ones above since there's no
+    # device/led_colors/current_color_hex involved on this tab at all.
+
+    def _save_macro_profile(self):
+        name = simpledialog.askstring(
+            "Save Macro Profile", "Profile name:", parent=self
+        )
+        if name is None:
+            return
+        name = name.strip()
+        if not name:
+            return
+        if name in self.macro_profiles and not messagebox.askyesno(
+            "Overwrite Profile", f'A macro profile named "{name}" already exists. Overwrite it?',
+            parent=self,
+        ):
+            return
+        self.macro_profiles[name] = self.macro_frame.export_config()
+        self.macro_profile_store.save(self.macro_profiles)
+        self._rebuild_profiles_menu()
+        self.status_var.set(f'● Saved macro profile "{name}"')
+
+    def _delete_macro_profile(self, name):
+        if name not in self.macro_profiles:
+            return
+        if not messagebox.askyesno(
+            "Delete Profile", f'Delete macro profile "{name}"? This cannot be undone.',
+            parent=self,
+        ):
+            return
+        del self.macro_profiles[name]
+        self.macro_profile_store.save(self.macro_profiles)
+        self._rebuild_profiles_menu()
+        self.status_var.set(f'● Deleted macro profile "{name}"')
+
+    def _load_macro_profile(self, name):
+        profile = self.macro_profiles.get(name)
+        if profile is None:
+            return
+        self.macro_frame.load_config(profile)
+        # load_config() suppresses on_change while it applies the profile
+        # (see MacroConfigFrame -- so opening/loading never wipes the real
+        # saved config, the bug fixed earlier), so it doesn't persist this
+        # on its own -- do that explicitly, same as every other macro edit.
+        self.macro_store.save(profile)
+        self.status_var.set(f'● Loaded macro profile "{name}"')
 
     # ---- macros --------------------------------------------------
 

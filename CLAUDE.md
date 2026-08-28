@@ -20,3 +20,4 @@ for the mouse numberpad*
 - Make Macro tab still say it's connected to the mouse (because it is, and changes should only go to that mouse)
 - Make macro profile saveable in the same way RGB settings are
 - Add a colour selector, click the button (next to pick color tab), then click a key to take that colour
+- Investigate if ubuntu pop-up for remote connection appears every time I want to use a macro
