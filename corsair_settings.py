@@ -946,6 +946,7 @@ class App(tk.Tk):
 
         self.connection = OpenRGBConnection()
         self.current_color_hex = "#ffffff"
+        self.eyedropper_active = False
 
         self._build_menu()
         self._build_toolbar()
@@ -1084,7 +1085,13 @@ class App(tk.Tk):
         tab.swatch_rect = swatch_rect
 
         ttk.Button(bar, text="Pick Color", command=lambda: self.pick_color(kind)).pack(
-            side="left", padx=(6, 20)
+            side="left", padx=(6, 4)
+        )
+        # One-shot: click it, then click any key/zone (on either tab) to
+        # pick up that key's current color instead of painting it -- a
+        # second click on this button cancels it without picking anything.
+        ttk.Button(bar, text="Eyedropper", command=self._toggle_eyedropper).pack(
+            side="left", padx=(0, 20)
         )
         ttk.Button(bar, text="Fill All", command=lambda: self.fill_all(kind)).pack(
             side="left", padx=4
@@ -1271,23 +1278,39 @@ class App(tk.Tk):
 
     # ---- color actions --------------------------------------------------
 
+    def _set_current_color(self, hex_color):
+        self.current_color_hex = hex_color
+        # Shared across every RGB tab -- update all of them, not just the
+        # one that changed it, so switching tabs shows the same color
+        # rather than each device remembering its own.
+        for tab in self.tabs.values():
+            if tab.swatch is not None:
+                tab.swatch.itemconfigure(tab.swatch_rect, fill=hex_color)
+
     def pick_color(self, kind):
         _, hex_color = colorchooser.askcolor(color=self.current_color_hex)
         if hex_color is None:
             return
-        self.current_color_hex = hex_color
-        # Shared across every RGB tab -- update all of them, not just the
-        # one the picker was opened from, so switching tabs shows the same
-        # color rather than each device remembering its own.
-        for tab in self.tabs.values():
-            if tab.swatch is not None:
-                tab.swatch.itemconfigure(tab.swatch_rect, fill=hex_color)
+        self._set_current_color(hex_color)
+
+    def _toggle_eyedropper(self):
+        self.eyedropper_active = not self.eyedropper_active
+        if self.eyedropper_active:
+            self.status_var.set("● Eyedropper active — click a key/zone to pick up its color")
+        else:
+            self._refresh_status_for_active_tab()
 
     def paint_key(self, kind, led_idx):
         tab = self.tabs[kind]
         device = self.connection.device(kind)
         if device is None:
             self.status_var.set("● Not connected — click Reconnect first")
+            return
+        if self.eyedropper_active:
+            led = device.leds[led_idx]
+            self._set_current_color(tab.led_colors.get(led.name) or rgbcolor_to_hex(led.colors[0]))
+            self.eyedropper_active = False
+            self._refresh_status_for_active_tab()
             return
         self.ensure_direct_mode(tab, device)
         if not self.connection.is_connected():
