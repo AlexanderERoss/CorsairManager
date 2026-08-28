@@ -900,8 +900,11 @@ class DeviceTab:
     widgets (grid/zone frame, color swatch, mode indicator -- built by
     App._build_rgb_controls(), the same method for both devices), its
     persistence stores, and its live per-device state (LED colors, current
-    paint color, current mode, loaded profiles). App holds one of these
-    per kind and routes every color action to it explicitly by kind.
+    mode, loaded profiles). App holds one of these per kind and routes
+    every color action to it explicitly by kind. The currently-selected
+    paint color itself is App-level, not per-tab -- see App.current_color_hex
+    -- so picking a color on one device's tab is reflected immediately on
+    the other's too, rather than each device remembering its own.
     """
 
     def __init__(self, kind, label, color_store, profile_store):
@@ -911,7 +914,6 @@ class DeviceTab:
         self.profile_store = profile_store
         self.led_colors = {}
         self.current_mode = None
-        self.current_color_hex = "#ffffff"
         self.profiles = {}
         # Set once the tab's widgets are built (App._build_rgb_controls()
         # for swatch/swatch_rect/mode_var, then the grid/zone frame itself
@@ -925,13 +927,12 @@ class DeviceTab:
     def load_persisted(self):
         store_data = self.color_store.load()
         self.led_colors = dict(store_data.get("leds", {}))
-        self.current_color_hex = store_data.get("current_color", "#ffffff")
         self.profiles = self.profile_store.load()
 
-    def persist_colors(self):
+    def persist_colors(self, current_color_hex):
         self.color_store.save({
             "leds": self.led_colors,
-            "current_color": self.current_color_hex,
+            "current_color": current_color_hex,
         })
 
 
@@ -943,10 +944,22 @@ class App(tk.Tk):
         self._apply_dark_theme()
 
         self.connection = OpenRGBConnection()
+        self.current_color_hex = "#ffffff"
 
         self._build_menu()
         self._build_toolbar()
         self._build_body()
+
+        # Loaded once here (from whichever store, keyboard's by
+        # convention) rather than per-tab -- see DeviceTab's docstring --
+        # then pushed onto every RGB tab's swatch, which was just built
+        # showing the "#ffffff" default above.
+        self.current_color_hex = self.tabs["keyboard"].color_store.load().get(
+            "current_color", "#ffffff"
+        )
+        for tab in self.tabs.values():
+            if tab.swatch is not None:
+                tab.swatch.itemconfigure(tab.swatch_rect, fill=self.current_color_hex)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._autosize()
@@ -1060,7 +1073,7 @@ class App(tk.Tk):
         swatch = tk.Canvas(bar, width=24, height=24, highlightthickness=1,
                             highlightbackground="#888888", bg=APP_BG)
         swatch_rect = swatch.create_rectangle(
-            0, 0, 24, 24, fill=tab.current_color_hex, outline=""
+            0, 0, 24, 24, fill=self.current_color_hex, outline=""
         )
         swatch.pack(side="left")
         tab.swatch = swatch
@@ -1246,12 +1259,16 @@ class App(tk.Tk):
     # ---- color actions --------------------------------------------------
 
     def pick_color(self, kind):
-        tab = self.tabs[kind]
-        _, hex_color = colorchooser.askcolor(color=tab.current_color_hex)
+        _, hex_color = colorchooser.askcolor(color=self.current_color_hex)
         if hex_color is None:
             return
-        tab.current_color_hex = hex_color
-        tab.swatch.itemconfigure(tab.swatch_rect, fill=hex_color)
+        self.current_color_hex = hex_color
+        # Shared across every RGB tab -- update all of them, not just the
+        # one the picker was opened from, so switching tabs shows the same
+        # color rather than each device remembering its own.
+        for tab in self.tabs.values():
+            if tab.swatch is not None:
+                tab.swatch.itemconfigure(tab.swatch_rect, fill=hex_color)
 
     def paint_key(self, kind, led_idx):
         tab = self.tabs[kind]
@@ -1263,13 +1280,13 @@ class App(tk.Tk):
         if not self.connection.is_connected():
             return
         led = device.leds[led_idx]
-        self.connection.safe_call(led.set_color, hex_to_rgbcolor(tab.current_color_hex))
+        self.connection.safe_call(led.set_color, hex_to_rgbcolor(self.current_color_hex))
         if not self.connection.is_connected():
             self.on_connection_lost(self.connection.last_error)
             return
-        tab.frame.set_key_color(led_idx, tab.current_color_hex)
-        tab.led_colors[led.name] = tab.current_color_hex
-        tab.persist_colors()
+        tab.frame.set_key_color(led_idx, self.current_color_hex)
+        tab.led_colors[led.name] = self.current_color_hex
+        tab.persist_colors(self.current_color_hex)
 
     def fill_all(self, kind):
         tab = self.tabs[kind]
@@ -1280,14 +1297,14 @@ class App(tk.Tk):
         self.ensure_direct_mode(tab, device)
         if not self.connection.is_connected():
             return
-        colors = [hex_to_rgbcolor(tab.current_color_hex)] * len(device.leds)
+        colors = [hex_to_rgbcolor(self.current_color_hex)] * len(device.leds)
         self.connection.safe_call(device.set_colors, colors)
         if not self.connection.is_connected():
             self.on_connection_lost(self.connection.last_error)
             return
-        tab.frame.set_all_colors(tab.current_color_hex)
-        tab.led_colors = {led.name: tab.current_color_hex for led in device.leds}
-        tab.persist_colors()
+        tab.frame.set_all_colors(self.current_color_hex)
+        tab.led_colors = {led.name: self.current_color_hex for led in device.leds}
+        tab.persist_colors(self.current_color_hex)
 
     def clear_all(self, kind):
         tab = self.tabs[kind]
@@ -1305,7 +1322,7 @@ class App(tk.Tk):
             return
         tab.frame.set_all_colors("#000000")
         tab.led_colors = {led.name: "#000000" for led in device.leds}
-        tab.persist_colors()
+        tab.persist_colors(self.current_color_hex)
 
     # ---- profiles --------------------------------------------------
 
@@ -1371,7 +1388,7 @@ class App(tk.Tk):
         for idx, color in enumerate(colors):
             tab.frame.set_key_color(idx, rgbcolor_to_hex(color))
         tab.led_colors = {led.name: rgbcolor_to_hex(c) for led, c in zip(device.leds, colors)}
-        tab.persist_colors()
+        tab.persist_colors(self.current_color_hex)
         self.status_var.set(f'● Connected — loaded profile "{name}"')
 
     # ---- macros --------------------------------------------------
