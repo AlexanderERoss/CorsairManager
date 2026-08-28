@@ -300,20 +300,31 @@ protocol, not just this one.
 
 ## `corsair_settings.py`
 
-A dark-themed Tkinter control panel with a tab per device — a **Keyboard**
-tab styled to roughly match the keyboard's real physical key layout and
-proportions (correct widths for Space, Enter, Shift, Backspace, Tab, Caps
-Lock, etc.), and a **Mouse** tab, itself split into an **RGB** sub-tab
-(listing its zones) and a **Macros** sub-tab (see "Numberpad macro daemon"
-above). That split mirrors how the two actually work under the hood, not
-just a UI grouping: RGB goes through this app's own connection to the
-OpenRGB SDK server, while Macros are read entirely independently by
-`mouse_macros_daemon.py`'s own process over its own hidraw interface — that:
+A dark-themed Tkinter control panel with a top-level tab per device —
+**Keyboard** and **Mouse** — each itself split into sub-tabs, rather than one
+flat panel per device:
+
+- **Keyboard → RGB**: the only sub-tab today, styled to roughly match the
+  keyboard's real physical key layout and proportions (correct widths for
+  Space, Enter, Shift, Backspace, Tab, Caps Lock, etc.).
+- **Mouse → RGB**: lists its zones.
+- **Mouse → Macros**: see "Numberpad macro daemon" above.
+
+Both RGB sub-tabs — Keyboard's and Mouse's — are built by the exact same
+code (`App._build_rgb_controls()`), just pointed at a different device: one
+color swatch, Pick Color, Fill All, and Turn Off per device, plus that
+device's own live Mode indicator. This isn't only a UI-layout choice: it
+mirrors how the app's two device connections and the mouse's separate
+Macros sub-tab already work independently of each other under the hood —
+RGB goes through this app's own connection to the OpenRGB SDK server, while
+Macros are read entirely independently by `mouse_macros_daemon.py`'s own
+process over its own hidraw interface. The app:
 
 - Connects to the SDK server and renders one button per LED/zone, for
   whichever of the keyboard and mouse are currently detected.
 - Lets you pick a color and paint individual keys/zones, fill the whole
-  device, or turn it off — independently per tab.
+  device, or turn it off — independently per device, each with its own
+  currently-selected paint color (not shared between keyboard and mouse).
 - Saves/loads/deletes named **profiles** (per-device color layouts) via
   the **Profiles** menu, which tracks whichever tab is currently active.
 - Lets you assign a keystroke sequence or shell command to each of the

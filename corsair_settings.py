@@ -54,6 +54,25 @@ MOUSE_ZONE_TEXT_PADDING = 32
 # it's shown here as "Numberpad", which is what it actually is physically.
 MOUSE_ZONE_LABEL_OVERRIDES = {"Buttons": "Numberpad"}
 
+# Keyboard key display names, applied after stripping the "Key: " prefix
+# (see keyboard_key_label) -- shorter/clearer text for keys whose real LED
+# name is too long or unclear at this button size; the LED name itself
+# (used for persistence and profiles) is untouched.
+KEYBOARD_KEY_LABEL_OVERRIDES = {
+    "Profile": "PROF",
+    "Print Screen": "PRTSCR",
+    "Scroll Lock": "SCRLK",
+    "Pause/Break": "Pause",
+    "Page Up": "PG UP",
+    "Page Down": "PG DN",
+    "Delete": "DEL",
+    "Media Previous": "Prev",
+    "Left Arrow": "⬅️",
+    "Right Arrow": "➡️",
+    "Up Arrow": "⬆️",
+    "Down Arrow": "⬇️",
+}
+
 # Key/zone labels are rendered in the LED's own color against a black button
 # body (see RoundedKeyButton) -- when a light is off or very dark, that text
 # becomes unreadable. Floor its lightness so labels stay legible, keeping
@@ -77,6 +96,19 @@ def readable_text_color(hex_str):
         return hex_str
     r, g, b = colorsys.hls_to_rgb(h, MIN_TEXT_LUMINANCE, s)
     return f"#{round(r * 255):02x}{round(g * 255):02x}{round(b * 255):02x}"
+
+
+def keyboard_key_label(name):
+    if name in KEYBOARD_KEY_LABEL_OVERRIDES:
+        return KEYBOARD_KEY_LABEL_OVERRIDES[name]
+    # "Number Pad 7" -> "N7", "Number Pad /" -> "N/", "Number Pad Enter" ->
+    # "NEnter", etc. -- every numpad key, not just the digits.
+    rest = name.removeprefix("Number Pad ")
+    if rest != name:
+        return f"N{rest}"
+    # "Media Mute" -> "Mute", "Media Play/Pause" -> "Play/Pause", etc. --
+    # every media key, to save space.
+    return name.replace("Media ", "")
 
 
 def mouse_zone_label(led_name):
@@ -344,49 +376,82 @@ class RoundedKeyButton(tk.Canvas):
 # led_name must match RGBController LED names exactly; entries are consumed
 # in device order, so a name appearing more than once (e.g. the spacebar's
 # three separately-addressable segments) picks up one LED per occurrence.
-LAYOUT_TEMPLATE = [
-    [("Profile", 1), ("Light", 1), ("Lock", 1), (None, 1.5), ("Logo", 1), (None, 4.5),
-     ("Key: Media Mute", 1)],
-    [("Key: Escape", 1), (None, 0.5),
+#
+# Split into three parallel templates -- main keyboard block, the nav/
+# function cluster (PrtScr/ScrLk/Pause, Insert/Home/PageUp, Delete/End/
+# PageDown, arrows), and numpad/media -- each rendered in its own Tkinter
+# column frame (see KeyboardGridFrame) rather than one shared coordinate
+# space. Every row index across all three lines up with the same physical
+# row (empty list where that column has nothing on that row), so within
+# each column every row starts at that column's own local x=0 -- e.g.
+# PrtScr/Insert/Delete, or N0/N1/N4/Stop, line up on the left for free,
+# with no cross-row pixel offsets to compute by hand.
+MAIN_LAYOUT_TEMPLATE = [
+    [("Profile", 2), ("Light", 2), ("Lock", 2), (None, 1.5), ("Logo", 2)],
+    # The 1.425-unit gap after Escape (vs. the F-key cluster's own internal
+    # 0.25-unit gaps) isn't arbitrary -- it's sized so F12's right edge
+    # lands exactly on Backspace's/the backslash key's right edge below.
+    [("Key: Escape", 1), (None, 1.425),
      ("Key: F1", 1), ("Key: F2", 1), ("Key: F3", 1), ("Key: F4", 1), (None, 0.25),
      ("Key: F5", 1), ("Key: F6", 1), ("Key: F7", 1), ("Key: F8", 1), (None, 0.25),
-     ("Key: F9", 1), ("Key: F10", 1), ("Key: F11", 1), ("Key: F12", 1), (None, 0.5),
-     ("Key: Print Screen", 1), ("Key: Scroll Lock", 1), ("Key: Pause/Break", 1), (None, 0.5),
-     ("Key: Media Stop", 1), ("Key: Media Previous", 1), ("Key: Media Play/Pause", 1),
-     ("Key: Media Next", 1)],
+     ("Key: F9", 1), ("Key: F10", 1), ("Key: F11", 1), ("Key: F12", 1)],
     [("Key: `", 1), ("Key: 1", 1), ("Key: 2", 1), ("Key: 3", 1), ("Key: 4", 1), ("Key: 5", 1),
      ("Key: 6", 1), ("Key: 7", 1), ("Key: 8", 1), ("Key: 9", 1), ("Key: 0", 1), ("Key: -", 1),
-     ("Key: =", 1), ("Key: Backspace", 2), (None, 0.5),
-     ("Key: Insert", 1), ("Key: Home", 1), ("Key: Page Up", 1), (None, 0.5),
-     ("Key: Num Lock", 1), ("Key: Number Pad /", 1), ("Key: Number Pad *", 1),
-     ("Key: Number Pad -", 1)],
+     ("Key: =", 1), ("Key: Backspace", 2)],
     [("Key: Tab", 1.5), ("Key: Q", 1), ("Key: W", 1), ("Key: E", 1), ("Key: R", 1),
      ("Key: T", 1), ("Key: Y", 1), ("Key: U", 1), ("Key: I", 1), ("Key: O", 1),
-     ("Key: P", 1), ("Key: [", 1), ("Key: ]", 1), ("Key: \\ (ANSI)", 1.5), (None, 0.5),
-     ("Key: Delete", 1), ("Key: End", 1), ("Key: Page Down", 1), (None, 0.5),
-     ("Key: Number Pad 7", 1), ("Key: Number Pad 8", 1), ("Key: Number Pad 9", 1),
-     ("Key: Number Pad +", 1)],
+     ("Key: P", 1), ("Key: [", 1), ("Key: ]", 1), ("Key: \\ (ANSI)", 1.5)],
     [("Key: Caps Lock", 1.75), ("Key: A", 1), ("Key: S", 1), ("Key: D", 1), ("Key: F", 1),
      ("Key: G", 1), ("Key: H", 1), ("Key: J", 1), ("Key: K", 1), ("Key: L", 1),
-     ("Key: ;", 1), ("Key: '", 1), ("Key: Enter", 2.25), (None, 4),
-     ("Key: Number Pad 4", 1), ("Key: Number Pad 5", 1), ("Key: Number Pad 6", 1)],
+     ("Key: ;", 1), ("Key: '", 1), ("Key: Enter", 2.25)],
     [("Key: Left Shift", 2.25), ("Key: Z", 1), ("Key: X", 1), ("Key: C", 1), ("Key: V", 1),
      ("Key: B", 1), ("Key: N", 1), ("Key: M", 1), ("Key: ,", 1), ("Key: .", 1),
-     ("Key: /", 1), ("Key: Right Shift", 2.75), (None, 1), ("Key: Up Arrow", 1), (None, 1),
-     ("Key: Number Pad 1", 1), ("Key: Number Pad 2", 1), ("Key: Number Pad 3", 1),
-     ("Key: Number Pad Enter", 1)],
+     ("Key: /", 1), ("Key: Right Shift", 2.75)],
     [("Key: Left Control", 1.25), ("Key: Left Windows", 1.25), ("Key: Left Alt", 1.25),
      ("Key: Space", 25 / 12), ("Key: Space", 25 / 12), ("Key: Space", 25 / 12),
      ("Key: Right Alt", 1.25), ("Key: Right Fn", 1), ("Key: Menu", 1),
-     ("Key: Right Control", 1.25), (None, 0.5),
-     ("Key: Left Arrow", 1), ("Key: Down Arrow", 1), ("Key: Right Arrow", 1), (None, 0.5),
-     ("Key: Number Pad 0", 2), ("Key: Number Pad .", 1)],
+     ("Key: Right Control", 1.25)],
+]
+
+NAV_LAYOUT_TEMPLATE = [
+    [],
+    [("Key: Print Screen", 1), ("Key: Scroll Lock", 1), ("Key: Pause/Break", 1)],
+    [("Key: Insert", 1), ("Key: Home", 1), ("Key: Page Up", 1)],
+    [("Key: Delete", 1), ("Key: End", 1), ("Key: Page Down", 1)],
+    [],
+    [(None, 1), ("Key: Up Arrow", 1), (None, 1)],
+    [("Key: Left Arrow", 1), ("Key: Down Arrow", 1), ("Key: Right Arrow", 1)],
+]
+
+NUMPAD_LAYOUT_TEMPLATE = [
+    [("Key: Media Mute", 1)],
+    [("Key: Media Stop", 1), ("Key: Media Previous", 1), ("Key: Media Play/Pause", 1),
+     ("Key: Media Next", 1)],
+    [("Key: Num Lock", 1), ("Key: Number Pad /", 1), ("Key: Number Pad *", 1),
+     ("Key: Number Pad -", 1)],
+    [("Key: Number Pad 7", 1), ("Key: Number Pad 8", 1), ("Key: Number Pad 9", 1),
+     ("Key: Number Pad +", 1)],
+    [("Key: Number Pad 4", 1), ("Key: Number Pad 5", 1), ("Key: Number Pad 6", 1)],
+    [("Key: Number Pad 1", 1), ("Key: Number Pad 2", 1), ("Key: Number Pad 3", 1),
+     ("Key: Number Pad Enter", 1)],
+    [("Key: Number Pad 0", 2), ("Key: Number Pad .", 1)],
 ]
 
 GAP = 3
 
 
 class KeyboardGridFrame(tk.Frame):
+    """Renders the keyboard as three independent Tkinter column frames --
+    main keyboard block, nav/function cluster, numpad/media (see the three
+    LAYOUT_TEMPLATEs above) -- rather than one grid of absolutely-
+    positioned buttons sharing a single coordinate space. Every row within
+    one column frame starts at that column's own local x=0, so rows that
+    are meant to line up (PrtScr/Insert/Delete; N0/N1/N4/Stop) do, for
+    free, without hand-computed pixel offsets spanning the whole keyboard.
+    """
+
+    COLUMN_GAP = 16
+
     def __init__(self, master, on_key_click):
         super().__init__(master, bg=SEPARATOR_BG)
         self.on_key_click = on_key_click
@@ -394,18 +459,27 @@ class KeyboardGridFrame(tk.Frame):
         self.enabled = True
         self._placeholder_label = None
 
+        self.main_col = tk.Frame(self, bg=SEPARATOR_BG)
+        self.nav_col = tk.Frame(self, bg=SEPARATOR_BG)
+        self.numpad_col = tk.Frame(self, bg=SEPARATOR_BG)
+        self._columns = (self.main_col, self.nav_col, self.numpad_col)
+
     def _clear(self):
-        for child in self.winfo_children():
-            child.destroy()
+        for col in self._columns:
+            for child in col.winfo_children():
+                child.destroy()
+            col.pack_forget()
+            col.configure(width=0, height=0)
+        if self._placeholder_label is not None:
+            self._placeholder_label.destroy()
+            self._placeholder_label = None
         self.buttons_by_index = {}
-        self._placeholder_label = None
-        self.configure(width=0, height=0)
 
     def build_placeholder(self, message):
         self._clear()
         label = tk.Label(self, text=message, justify="center", anchor="center",
                           bg=SEPARATOR_BG, fg=FG_TEXT)
-        label.grid(row=0, column=0, padx=40, pady=40)
+        label.pack(padx=40, pady=40)
         self._placeholder_label = label
 
     def build_from_device(self, device):
@@ -414,45 +488,55 @@ class KeyboardGridFrame(tk.Frame):
             self.build_placeholder("No LEDs reported by device.")
             return
 
+        for col, padx in zip(self._columns, (0, (self.COLUMN_GAP, 0), (self.COLUMN_GAP, 0))):
+            col.pack(side="left", anchor="n", padx=padx)
+
         by_name = defaultdict(deque)
         for i, led in enumerate(device.leds):
             by_name[led.name].append(i)
 
+        for col, template in (
+            (self.main_col, MAIN_LAYOUT_TEMPLATE),
+            (self.nav_col, NAV_LAYOUT_TEMPLATE),
+            (self.numpad_col, NUMPAD_LAYOUT_TEMPLATE),
+        ):
+            self._build_column(col, template, by_name, device)
+
+        # LEDs no template placed (layout drift safety net) get an extra
+        # row, below the main column.
+        leftover = sorted(idx for indices in by_name.values() for idx in indices)
+        if leftover:
+            main_max_x = self.main_col.winfo_reqwidth()
+            y = len(MAIN_LAYOUT_TEMPLATE) * (KEY_SIZE + GAP) + 10
+            tk.Label(self.main_col, text="Other LEDs:", bg=SEPARATOR_BG, fg=FG_TEXT).place(x=0, y=y)
+            y += 24
+            x = 0
+            for led_idx in leftover:
+                self._make_key_button(self.main_col, x, y, KEY_SIZE, KEY_SIZE, led_idx, device)
+                x += KEY_SIZE + GAP
+            self.main_col.configure(
+                width=max(main_max_x, x), height=y + KEY_SIZE + 10,
+            )
+
+    def _build_column(self, col, template, by_name, device):
         max_x = 0
-        row_idx = 0
-        for row in LAYOUT_TEMPLATE:
+        for row_idx, row in enumerate(template):
             x = 0
             y = row_idx * (KEY_SIZE + GAP)
             for name, units in row:
                 width_px = round(units * KEY_SIZE)
                 if name is not None and by_name.get(name):
-                    self._make_key_button(x, y, width_px, KEY_SIZE, by_name[name].popleft(), device)
+                    self._make_key_button(col, x, y, width_px, KEY_SIZE, by_name[name].popleft(), device)
                 x += width_px + GAP
             max_x = max(max_x, x)
-            row_idx += 1
+        col.configure(width=max_x, height=len(template) * (KEY_SIZE + GAP))
 
-        # LEDs the template didn't place (layout drift safety net) get an extra row.
-        leftover = sorted(idx for indices in by_name.values() for idx in indices)
-        total_h = row_idx * (KEY_SIZE + GAP)
-        if leftover:
-            y = total_h + 10
-            tk.Label(self, text="Other LEDs:", bg=SEPARATOR_BG, fg=FG_TEXT).place(x=0, y=y)
-            y += 24
-            x = 0
-            for led_idx in leftover:
-                self._make_key_button(x, y, KEY_SIZE, KEY_SIZE, led_idx, device)
-                x += KEY_SIZE + GAP
-            max_x = max(max_x, x)
-            total_h = y + KEY_SIZE + 10
-
-        self.configure(width=max_x, height=total_h)
-
-    def _make_key_button(self, x, y, width, height, led_idx, device):
+    def _make_key_button(self, parent, x, y, width, height, led_idx, device):
         led = device.leds[led_idx]
-        name = led.name.removeprefix("Key: ")
+        name = keyboard_key_label(led.name.removeprefix("Key: "))
         color_hex = rgbcolor_to_hex(led.colors[0])
         btn = RoundedKeyButton(
-            self, text=name, width=width, height=height, bg_color=KEY_BODY_COLOR,
+            parent, text=name, width=width, height=height, bg_color=KEY_BODY_COLOR,
             fg_color=color_hex,
             command=lambda idx=led_idx: self._handle_click(idx),
         )
@@ -554,6 +638,10 @@ MACRO_TYPE_KEYS = "Keystroke"
 MACRO_TYPE_COMMAND = "Command"
 MACRO_TYPES = [MACRO_TYPE_NONE, MACRO_TYPE_KEYS, MACRO_TYPE_COMMAND]
 
+# Shared so the Keystroke row's "Record" button and the Command row's
+# "Edit" button always render the same width regardless of label length.
+MACRO_ACTION_BUTTON_WIDTH = 8
+
 
 class MacroRecorderDialog(tk.Toplevel):
     """Modal recorder: every key pressed while this dialog is open is
@@ -626,6 +714,50 @@ class MacroRecorderDialog(tk.Toplevel):
         self.destroy()
 
 
+class CommandEditDialog(tk.Toplevel):
+    """Modal single-line editor for a macro button's shell command --
+    mirrors MacroRecorderDialog's shape (same styling, same
+    Cancel/confirm pattern) so editing a command feels like the same kind
+    of action as recording keys, just for the other macro type. Sets
+    .result to the entered text on OK, leaves it None on Cancel/close.
+    """
+
+    def __init__(self, master, initial_command=""):
+        super().__init__(master)
+        self.title("Edit Command")
+        self.configure(bg=APP_BG)
+        self.resizable(False, False)
+
+        self.result = None
+
+        ttk.Label(self, text="Shell command to run:").pack(padx=20, pady=(16, 8))
+
+        self.command_var = tk.StringVar(value=initial_command)
+        entry = ttk.Entry(self, textvariable=self.command_var, width=48)
+        entry.pack(padx=20, pady=4)
+        entry.icursor("end")
+        entry.focus_set()
+        entry.bind("<Return>", lambda _e: self._ok())
+
+        btns = ttk.Frame(self)
+        btns.pack(pady=(8, 16))
+        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="left", padx=4)
+        ttk.Button(btns, text="OK", command=self._ok).pack(side="left", padx=4)
+
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        self.transient(master)
+        self.grab_set()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+    def _ok(self):
+        self.result = self.command_var.get().strip()
+        self.destroy()
+
+
 class MacroConfigFrame(tk.Frame):
     """One row per numberpad button: a dropdown choosing what it does
     (nothing / a recorded keystroke sequence / a shell command), plus that
@@ -692,13 +824,22 @@ class MacroConfigFrame(tk.Frame):
                 side="left", padx=(0, 6)
             )
             ttk.Button(
-                state["editor_area"], text="Record",
+                state["editor_area"], text="Record", width=MACRO_ACTION_BUTTON_WIDTH,
                 command=lambda n=button_num: self._record(n),
             ).pack(side="left")
         elif kind == MACRO_TYPE_COMMAND:
-            ttk.Entry(state["editor_area"], textvariable=state["command_var"], width=42).pack(
-                side="left"
+            # Same shape as the Keystroke row above (preview label + one
+            # action button opening a dialog) rather than a directly-
+            # editable field -- Edit is the only way to change this.
+            preview_var = tk.StringVar(value=state["command_var"].get() or "(no command set)")
+            state["preview_var"] = preview_var
+            ttk.Label(state["editor_area"], textvariable=preview_var, width=32).pack(
+                side="left", padx=(0, 6)
             )
+            ttk.Button(
+                state["editor_area"], text="Edit", width=MACRO_ACTION_BUTTON_WIDTH,
+                command=lambda n=button_num: self._edit_command(n),
+            ).pack(side="left")
         self._notify_change()
 
     def _record(self, button_num):
@@ -708,6 +849,15 @@ class MacroConfigFrame(tk.Frame):
         if dialog.result is not None:
             state["sequence"] = dialog.result
             state["preview_var"].set(format_sequence(state["sequence"]) or "(none recorded)")
+            self._notify_change()
+
+    def _edit_command(self, button_num):
+        state = self._rows[button_num]
+        dialog = CommandEditDialog(self, initial_command=state["command_var"].get())
+        self.wait_window(dialog)
+        if dialog.result is not None:
+            state["command_var"].set(dialog.result)
+            state["preview_var"].set(dialog.result or "(no command set)")
             self._notify_change()
 
     def _notify_change(self):
@@ -746,31 +896,42 @@ class MacroConfigFrame(tk.Frame):
 
 class DeviceTab:
     """Bundles everything App needs to drive one device (keyboard or
-    mouse) through the shared color-action code path: its UI frame, its
+    mouse) through the shared color-action code path: its RGB tab's
+    widgets (grid/zone frame, color swatch, mode indicator -- built by
+    App._build_rgb_controls(), the same method for both devices), its
     persistence stores, and its live per-device state (LED colors, current
-    mode, loaded profiles). App holds one of these per kind and routes
-    every action through whichever tab is currently selected.
+    paint color, current mode, loaded profiles). App holds one of these
+    per kind and routes every color action to it explicitly by kind.
     """
 
-    def __init__(self, kind, label, frame, color_store, profile_store):
+    def __init__(self, kind, label, color_store, profile_store):
         self.kind = kind
         self.label = label
-        self.frame = frame
         self.color_store = color_store
         self.profile_store = profile_store
         self.led_colors = {}
         self.current_mode = None
+        self.current_color_hex = "#ffffff"
         self.profiles = {}
+        # Set once the tab's widgets are built (App._build_rgb_controls()
+        # for swatch/swatch_rect/mode_var, then the grid/zone frame itself
+        # for frame) -- None only during the brief window between this
+        # object's construction and _build_body() finishing.
+        self.frame = None
+        self.swatch = None
+        self.swatch_rect = None
+        self.mode_var = None
 
     def load_persisted(self):
         store_data = self.color_store.load()
         self.led_colors = dict(store_data.get("leds", {}))
+        self.current_color_hex = store_data.get("current_color", "#ffffff")
         self.profiles = self.profile_store.load()
 
-    def persist_colors(self, current_color_hex):
+    def persist_colors(self):
         self.color_store.save({
             "leds": self.led_colors,
-            "current_color": current_color_hex,
+            "current_color": self.current_color_hex,
         })
 
 
@@ -782,18 +943,10 @@ class App(tk.Tk):
         self._apply_dark_theme()
 
         self.connection = OpenRGBConnection()
-        self.current_color_hex = "#ffffff"
 
         self._build_menu()
         self._build_toolbar()
         self._build_body()
-
-        # Load whatever each tab's initial color came from its own store
-        # (kept independent so keyboard/mouse never share a "current_color").
-        self.current_color_hex = self.tabs["keyboard"].color_store.load().get(
-            "current_color", "#ffffff"
-        )
-        self.swatch.itemconfigure(self.swatch_rect, fill=self.current_color_hex)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._autosize()
@@ -818,6 +971,27 @@ class App(tk.Tk):
                          padding=(10, 4))
         style.map("TNotebook.Tab", background=[("selected", "#333333")],
                   foreground=[("selected", FG_TEXT)])
+
+        # ttk's own styling only reaches the combobox's closed field --
+        # the open dropdown list is a plain Tk Listbox underneath, which
+        # ttk styles don't touch at all, so it needs the classic
+        # option database instead to actually go dark too.
+        style.configure("TCombobox", fieldbackground="#1a1a1a", background="#1a1a1a",
+                         foreground=FG_TEXT, arrowcolor=FG_TEXT,
+                         selectbackground="#1a1a1a", selectforeground=FG_TEXT)
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", "#1a1a1a")],
+                  background=[("readonly", "#1a1a1a"), ("active", "#2a2a2a")],
+                  foreground=[("readonly", FG_TEXT)])
+        self.option_add("*TCombobox*Listbox.background", "#1a1a1a")
+        self.option_add("*TCombobox*Listbox.foreground", FG_TEXT)
+        self.option_add("*TCombobox*Listbox.selectBackground", "#333333")
+        self.option_add("*TCombobox*Listbox.selectForeground", FG_TEXT)
+
+        style.configure("TEntry", fieldbackground="#1a1a1a", foreground=FG_TEXT,
+                         insertcolor=FG_TEXT)
+        style.map("TEntry", fieldbackground=[("readonly", "#1a1a1a"), ("disabled", "#1a1a1a")],
+                  foreground=[("readonly", FG_TEXT), ("disabled", FG_TEXT)])
 
     def _autosize(self):
         self.update_idletasks()
@@ -858,6 +1032,10 @@ class App(tk.Tk):
             self.profiles_menu.add_cascade(label=name, menu=entry_menu)
 
     def _build_toolbar(self):
+        # Connection-level only -- status and Reconnect apply equally to
+        # both devices. The RGB action controls (color swatch, Pick Color,
+        # Fill All, Turn Off, Mode) live inside each device's own RGB tab
+        # instead; see _build_rgb_controls().
         bar = ttk.Frame(self)
         bar.pack(side="top", fill="x", padx=8, pady=6)
 
@@ -868,44 +1046,83 @@ class App(tk.Tk):
             side="left", padx=(10, 20)
         )
 
-        self.swatch = tk.Canvas(bar, width=24, height=24, highlightthickness=1,
-                                 highlightbackground="#888888", bg=APP_BG)
-        self.swatch_rect = self.swatch.create_rectangle(
-            0, 0, 24, 24, fill=self.current_color_hex, outline=""
-        )
-        self.swatch.pack(side="left")
+    def _build_rgb_controls(self, parent, kind):
+        """Builds one device's RGB action bar -- color swatch, Pick Color,
+        Fill All, Turn Off, and its Mode indicator -- and wires it to
+        that device's DeviceTab. Used identically for the Keyboard and
+        Mouse RGB tabs: one implementation of these controls, called
+        twice with a different `kind`, rather than duplicated per device.
+        """
+        tab = self.tabs[kind]
+        bar = ttk.Frame(parent)
+        bar.pack(side="top", fill="x", pady=(0, 8))
 
-        ttk.Button(bar, text="Pick Color", command=self.pick_color).pack(
+        swatch = tk.Canvas(bar, width=24, height=24, highlightthickness=1,
+                            highlightbackground="#888888", bg=APP_BG)
+        swatch_rect = swatch.create_rectangle(
+            0, 0, 24, 24, fill=tab.current_color_hex, outline=""
+        )
+        swatch.pack(side="left")
+        tab.swatch = swatch
+        tab.swatch_rect = swatch_rect
+
+        ttk.Button(bar, text="Pick Color", command=lambda: self.pick_color(kind)).pack(
             side="left", padx=(6, 20)
         )
+        ttk.Button(bar, text="Fill All", command=lambda: self.fill_all(kind)).pack(
+            side="left", padx=4
+        )
+        ttk.Button(bar, text="Turn Off", command=lambda: self.clear_all(kind)).pack(
+            side="left", padx=4
+        )
 
-        ttk.Button(bar, text="Fill All", command=self.fill_all).pack(side="left", padx=4)
-        ttk.Button(bar, text="Turn Off", command=self.clear_all).pack(side="left", padx=4)
-
-        ttk.Button(
-            bar, text="Set as Static (persist)", command=self.set_static
-        ).pack(side="left", padx=(20, 4))
-
-        self.mode_var = tk.StringVar(value="Mode: —")
-        ttk.Label(bar, textvariable=self.mode_var).pack(side="right")
+        tab.mode_var = tk.StringVar(value="Mode: —")
+        ttk.Label(bar, textvariable=tab.mode_var).pack(side="right")
 
     def _build_body(self):
+        self.tabs = {
+            "keyboard": DeviceTab(
+                "keyboard", "Keyboard", ColorStore(CONFIG_FILE), ProfileStore(PROFILES_FILE),
+            ),
+            "mouse": DeviceTab(
+                "mouse", "Mouse", ColorStore(MOUSE_CONFIG_FILE), ProfileStore(MOUSE_PROFILES_FILE),
+            ),
+        }
+        for tab in self.tabs.values():
+            tab.load_persisted()
+
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(side="top", fill="both", expand=True, padx=8, pady=(0, 8))
 
+        # Both devices get the same shape: an outer tab, holding a nested
+        # notebook whose RGB sub-tab is built by the one shared
+        # _build_rgb_controls() call. Keyboard's nested notebook only has
+        # that one sub-tab today, but it's structured the same as Mouse's
+        # (which also has Macros) rather than as a special case, so the
+        # RGB controls are genuinely the same code path for both devices,
+        # not just similar-looking duplicates.
         self.keyboard_tab_frame = ttk.Frame(self.notebook)
-        keyboard_grid = KeyboardGridFrame(self.keyboard_tab_frame, on_key_click=self.paint_key)
-        keyboard_grid.pack(padx=10, pady=10, anchor="nw")
         self.notebook.add(self.keyboard_tab_frame, text="Keyboard")
 
-        # The Mouse tab is itself split into RGB and Macros sub-tabs. These
+        self.keyboard_notebook = ttk.Notebook(self.keyboard_tab_frame)
+        self.keyboard_notebook.pack(fill="both", expand=True)
+
+        self.keyboard_rgb_frame = ttk.Frame(self.keyboard_notebook)
+        self._build_rgb_controls(self.keyboard_rgb_frame, "keyboard")
+        keyboard_grid = KeyboardGridFrame(
+            self.keyboard_rgb_frame, on_key_click=lambda idx: self.paint_key("keyboard", idx)
+        )
+        keyboard_grid.pack(padx=10, pady=10, anchor="nw")
+        self.keyboard_notebook.add(self.keyboard_rgb_frame, text="RGB")
+        self.tabs["keyboard"].frame = keyboard_grid
+
+        # The Mouse tab is split into RGB and Macros sub-tabs. These
         # aren't just a UI grouping -- they're driven by two genuinely
         # separate subsystems: RGB goes through this app's own OpenRGB SDK
-        # connection, while Macros are read by mouse_macros_daemon.py's
-        # independent process, over its own dynamically-discovered hidraw
-        # interface (see that file's find_hidraw_device()). Splitting them
-        # here mirrors that split rather than presenting one flat tab that
-        # implies a single code path.
+        # connection (via _build_rgb_controls(), same as Keyboard above),
+        # while Macros are read by mouse_macros_daemon.py's independent
+        # process, over its own dynamically-discovered hidraw interface
+        # (see that file's find_hidraw_device()).
         self.mouse_tab_frame = ttk.Frame(self.notebook)
         self.notebook.add(self.mouse_tab_frame, text="Mouse")
 
@@ -913,9 +1130,13 @@ class App(tk.Tk):
         self.mouse_notebook.pack(fill="both", expand=True)
 
         self.mouse_rgb_frame = ttk.Frame(self.mouse_notebook)
-        mouse_zones = MouseZoneFrame(self.mouse_rgb_frame, on_zone_click=self.paint_key)
+        self._build_rgb_controls(self.mouse_rgb_frame, "mouse")
+        mouse_zones = MouseZoneFrame(
+            self.mouse_rgb_frame, on_zone_click=lambda idx: self.paint_key("mouse", idx)
+        )
         mouse_zones.pack(padx=10, pady=10, anchor="nw")
         self.mouse_notebook.add(self.mouse_rgb_frame, text="RGB")
+        self.tabs["mouse"].frame = mouse_zones
 
         self.mouse_macros_frame = ttk.Frame(self.mouse_notebook)
         self.macro_store = MacroStore()
@@ -924,20 +1145,9 @@ class App(tk.Tk):
         self.macro_frame.load_config(self.macro_store.load())
         self.mouse_notebook.add(self.mouse_macros_frame, text="Macros")
 
-        self.tabs = {
-            "keyboard": DeviceTab(
-                "keyboard", "Keyboard", keyboard_grid,
-                ColorStore(CONFIG_FILE), ProfileStore(PROFILES_FILE),
-            ),
-            "mouse": DeviceTab(
-                "mouse", "Mouse", mouse_zones,
-                ColorStore(MOUSE_CONFIG_FILE), ProfileStore(MOUSE_PROFILES_FILE),
-            ),
-        }
-        for tab in self.tabs.values():
-            tab.load_persisted()
         self.active_kind = "keyboard"
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self.keyboard_notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.mouse_notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     # ---- active-tab routing --------------------------------------------
@@ -945,14 +1155,17 @@ class App(tk.Tk):
     def _on_tab_changed(self, _event=None):
         # Identity comparison against the frames built above, rather than
         # indexing into a hardcoded kind-order list, so this stays correct
-        # regardless of tab order and works for the nested Mouse notebook.
+        # regardless of tab order and works for both nested notebooks.
+        # Keyboard's nested notebook only ever has one sub-tab today, so
+        # its selection doesn't affect active_kind, but is still routed
+        # through here for consistency (and correctness if it ever grows
+        # a second one).
         if self.nametowidget(self.notebook.select()) is self.mouse_tab_frame:
             selected_mouse_subtab = self.nametowidget(self.mouse_notebook.select())
             self.active_kind = "mouse" if selected_mouse_subtab is self.mouse_rgb_frame else "macros"
         else:
             self.active_kind = "keyboard"
         self._rebuild_profiles_menu()
-        self._refresh_mode_label()
         self._refresh_status_for_active_tab()
 
     def _active_tab(self):
@@ -985,7 +1198,7 @@ class App(tk.Tk):
         self.update_idletasks()
         ok = self.connection.connect()
         for tab in self.tabs.values():
-            tab.current_mode = None
+            self._set_tab_mode(tab, None)
 
         for kind, tab in self.tabs.items():
             device = self.connection.device(kind)
@@ -1003,7 +1216,6 @@ class App(tk.Tk):
                 tab.frame.set_enabled(False)
 
         self._refresh_status_for_active_tab()
-        self._refresh_mode_label()
         self._rebuild_profiles_menu()
         self._autosize()
 
@@ -1011,13 +1223,16 @@ class App(tk.Tk):
         self.status_var.set(f"● Disconnected: {reason}")
         for tab in self.tabs.values():
             tab.frame.set_enabled(False)
+            self._set_tab_mode(tab, None)
 
-    def _refresh_mode_label(self):
-        tab = self._active_tab()
-        if self._active_device() is not None:
-            self.mode_var.set(f"Mode: {tab.current_mode or 'unknown'}")
-        else:
-            self.mode_var.set("Mode: —")
+    def _set_tab_mode(self, tab, mode):
+        # Each RGB tab shows its own Mode indicator, always live (not just
+        # when that tab happens to be selected), so update it directly
+        # here rather than via a separate "refresh the active tab's label"
+        # step.
+        tab.current_mode = mode
+        if tab.mode_var is not None:
+            tab.mode_var.set(f"Mode: {mode}" if mode else "Mode: —")
 
     def ensure_direct_mode(self, tab, device):
         if tab.current_mode == "Direct":
@@ -1026,36 +1241,21 @@ class App(tk.Tk):
         if not self.connection.is_connected():
             self.on_connection_lost(self.connection.last_error)
             return
-        tab.current_mode = "Direct"
-        self._refresh_mode_label()
-
-    def set_static(self):
-        tab = self._active_tab()
-        device = self._active_device()
-        if device is None:
-            return
-        self.connection.safe_call(device.set_mode, "Static", save=True)
-        if not self.connection.is_connected():
-            self.on_connection_lost(self.connection.last_error)
-            return
-        tab.current_mode = "Static"
-        self._refresh_mode_label()
-        self.status_var.set(
-            "● Connected — Static mode set. Click any zone to resume per-zone editing."
-        )
+        self._set_tab_mode(tab, "Direct")
 
     # ---- color actions --------------------------------------------------
 
-    def pick_color(self):
-        _, hex_color = colorchooser.askcolor(color=self.current_color_hex)
+    def pick_color(self, kind):
+        tab = self.tabs[kind]
+        _, hex_color = colorchooser.askcolor(color=tab.current_color_hex)
         if hex_color is None:
             return
-        self.current_color_hex = hex_color
-        self.swatch.itemconfigure(self.swatch_rect, fill=hex_color)
+        tab.current_color_hex = hex_color
+        tab.swatch.itemconfigure(tab.swatch_rect, fill=hex_color)
 
-    def paint_key(self, led_idx):
-        tab = self._active_tab()
-        device = self._active_device()
+    def paint_key(self, kind, led_idx):
+        tab = self.tabs[kind]
+        device = self.connection.device(kind)
         if device is None:
             self.status_var.set("● Not connected — click Reconnect first")
             return
@@ -1063,35 +1263,35 @@ class App(tk.Tk):
         if not self.connection.is_connected():
             return
         led = device.leds[led_idx]
-        self.connection.safe_call(led.set_color, hex_to_rgbcolor(self.current_color_hex))
+        self.connection.safe_call(led.set_color, hex_to_rgbcolor(tab.current_color_hex))
         if not self.connection.is_connected():
             self.on_connection_lost(self.connection.last_error)
             return
-        tab.frame.set_key_color(led_idx, self.current_color_hex)
-        tab.led_colors[led.name] = self.current_color_hex
-        tab.persist_colors(self.current_color_hex)
+        tab.frame.set_key_color(led_idx, tab.current_color_hex)
+        tab.led_colors[led.name] = tab.current_color_hex
+        tab.persist_colors()
 
-    def fill_all(self):
-        tab = self._active_tab()
-        device = self._active_device()
+    def fill_all(self, kind):
+        tab = self.tabs[kind]
+        device = self.connection.device(kind)
         if device is None:
             self.status_var.set("● Not connected — click Reconnect first")
             return
         self.ensure_direct_mode(tab, device)
         if not self.connection.is_connected():
             return
-        colors = [hex_to_rgbcolor(self.current_color_hex)] * len(device.leds)
+        colors = [hex_to_rgbcolor(tab.current_color_hex)] * len(device.leds)
         self.connection.safe_call(device.set_colors, colors)
         if not self.connection.is_connected():
             self.on_connection_lost(self.connection.last_error)
             return
-        tab.frame.set_all_colors(self.current_color_hex)
-        tab.led_colors = {led.name: self.current_color_hex for led in device.leds}
-        tab.persist_colors(self.current_color_hex)
+        tab.frame.set_all_colors(tab.current_color_hex)
+        tab.led_colors = {led.name: tab.current_color_hex for led in device.leds}
+        tab.persist_colors()
 
-    def clear_all(self):
-        tab = self._active_tab()
-        device = self._active_device()
+    def clear_all(self, kind):
+        tab = self.tabs[kind]
+        device = self.connection.device(kind)
         if device is None:
             self.status_var.set("● Not connected — click Reconnect first")
             return
@@ -1105,7 +1305,7 @@ class App(tk.Tk):
             return
         tab.frame.set_all_colors("#000000")
         tab.led_colors = {led.name: "#000000" for led in device.leds}
-        tab.persist_colors(self.current_color_hex)
+        tab.persist_colors()
 
     # ---- profiles --------------------------------------------------
 
@@ -1171,7 +1371,7 @@ class App(tk.Tk):
         for idx, color in enumerate(colors):
             tab.frame.set_key_color(idx, rgbcolor_to_hex(color))
         tab.led_colors = {led.name: rgbcolor_to_hex(c) for led, c in zip(device.leds, colors)}
-        tab.persist_colors(self.current_color_hex)
+        tab.persist_colors()
         self.status_var.set(f'● Connected — loaded profile "{name}"')
 
     # ---- macros --------------------------------------------------
