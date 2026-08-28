@@ -1,22 +1,26 @@
 # Corsair Settings
 
 Linux RGB control for the **Corsair K70 RGB PRO Optical-Mechanical** keyboard
-(USB `1B1C:1BC6`) — a device with no official Linux support and no existing
+(USB `1B1C:1BC6`) and the **Corsair Scimitar RGB Elite** mouse (USB
+`1B1C:1BE3`) — two devices with no official Linux support and no existing
 open-source OpenRGB implementation. This project adds that support and
-provides a small desktop app to drive it.
+provides a small desktop app to drive both. It also remaps the Scimitar's
+12-button numberpad grid to keystrokes/commands — those buttons don't
+generate standard input events at all, so this needed its own
+reverse-engineered daemon (see "Numberpad macro daemon" below).
 
 ## Installation
 
 From-source install — this repo ships no vendored OpenRGB source tree and no
 prebuilt binary; it clones upstream OpenRGB fresh at the pinned commit and
-applies this project's two local patches on top.
+applies this project's three local patches on top.
 
 ```bash
 # 1. System prerequisites (build toolchain + runtime)
 sudo apt update
 sudo apt install -y build-essential qt6-base-dev qt6-base-dev-tools qt6-svg-dev \
     qt6-tools-dev libusb-1.0-0-dev libhidapi-dev pkg-config qmake6 libmbedtls-dev \
-    python3-tk git
+    python3-tk git xdotool
 
 # 2. Clone this project
 git clone <your-repo-url> CorsairSettings
@@ -27,9 +31,10 @@ git clone https://gitlab.com/CalcProgrammer1/OpenRGB.git setup/openrgb-source
 cd setup/openrgb-source
 git checkout 49e16871414b2fbe2d169f90c74b01d59ef4165f
 
-# 4. Apply this project's two local patches, in order
+# 4. Apply this project's three local patches, in order
 git apply ../openrgb_k70_om_patch.diff
 git apply ../openrgb_headless_pluginlist_crash_fix.diff
+git apply ../openrgb_scimitar_elite_patch.diff
 
 # 5. Build
 qmake6 OpenRGB.pro
@@ -42,14 +47,18 @@ cd ../..
 # 7. Install the service, udev rule, and isolated system account
 setup/setup_corsairmanager.sh
 
-# 8. Replug the keyboard so the new udev rule actually applies to it
-#    (skip if it wasn't plugged in yet)
+# 8. Replug the keyboard and/or mouse so the new udev rules actually apply
+#    (skip whichever wasn't plugged in yet)
 
 # 9. Python side
 python3 -m venv .venv
 .venv/bin/pip install openrgb-python
 
-# 10. Run it
+# 10. Install the numberpad macro daemon (udev rule + systemd --user service)
+#     -- optional, only needed if you want the macro buttons remapped
+setup/setup_mousemacros.sh
+
+# 11. Run it
 .venv/bin/python3 corsair_settings.py
 ```
 
@@ -65,10 +74,13 @@ git, and not in `ckb-next`. This project:
    protocol/keymap for it.
 2. Fixes a real hardware quirk found by reverse-engineering against the
    physical keyboard (see below).
-3. Runs the patched OpenRGB build as a hardened background service under an
+3. Similarly patches OpenRGB to recognize the Corsair Scimitar RGB Elite
+   mouse, whose lighting zones were reverse-engineered from scratch against
+   the physical device (see below).
+4. Runs the patched OpenRGB build as a hardened background service under an
    isolated system account, for a specific security reason (also below).
-4. Ships a small Tkinter app, `corsair_settings.py`, as the actual day-to-day
-   control panel.
+5. Ships a small Tkinter app, `corsair_settings.py`, as the actual day-to-day
+   control panel for both devices.
 
 ## Architecture
 
@@ -76,23 +88,29 @@ git, and not in `ckb-next`. This project:
 corsair_settings.py  →  TCP 127.0.0.1:6742  →  openrgb-corsairmanager.service
    (your user account)      (SDK protocol)         (runs as `corsairmanager`)
                                                             │
-                                                     /dev/hidraw (interface 1 only)
-                                                            │
-                                                   Corsair K70 RGB PRO OM
+                                                     /dev/hidraw (interface 1 only,
+                                                      per device)
+                                                       │              │
+                                             Corsair K70 RGB    Corsair Scimitar
+                                               PRO OM (kbd)      RGB Elite (mouse)
 ```
 
 ### Security isolation: why a dedicated service account
 
-The keyboard exposes multiple USB HID interfaces: interface 0 reports actual
-keystrokes (a keylogger's dream if any untrusted process can read it),
-interface 1 is the RGB lighting control channel this project needs, and
-interface 2 is unused here. Rather than let the desktop user's own processes
-open the keyboard's HID devices directly, the OpenRGB server runs as a
-separate, unprivileged system account (`corsairmanager`) that:
+Both devices expose multiple USB HID interfaces beyond the one this project
+needs. The keyboard's interface 0 reports actual keystrokes (a keylogger's
+dream if any untrusted process can read it); the mouse similarly exposes a
+keystroke-injection-capable interface (interface 3, used for its onboard
+macro buttons) that this project never touches. Interface 1 is the RGB
+lighting control channel this project needs on both devices. Rather than let
+the desktop user's own processes open either device's HID nodes directly,
+the OpenRGB server runs as a separate, unprivileged system account
+(`corsairmanager`) that:
 
 - Has no login shell and no home directory.
-- Is granted udev access to **only** interface 1 (`62-corsair-corsairmanager.rules`),
-  never interface 0.
+- Is granted udev access to **only** interface 1 of each device
+  (`62-corsair-corsairmanager.rules`), never the keystroke-capable
+  interfaces.
 - Runs under systemd hardening (`NoNewPrivileges`, `ProtectSystem=strict`,
   `ProtectHome`, restricted `ReadWritePaths`).
 - Listens only on `127.0.0.1:6742`, never on the network.
@@ -105,10 +123,11 @@ over that loopback TCP socket.
 
 Built from a full copy of upstream OpenRGB at a pinned commit (cloned into
 `setup/openrgb-source/` per the Installation steps above; see
-`setup/openrgb-source/PROVENANCE.md` once cloned) with two local patches on
-top: `setup/openrgb_k70_om_patch.diff` (K70 OM device support) and
+`setup/openrgb-source/PROVENANCE.md` once cloned) with three local patches on
+top: `setup/openrgb_k70_om_patch.diff` (K70 OM device support),
 `setup/openrgb_headless_pluginlist_crash_fix.diff` (unrelated crash fix, see
-below).
+below), and `setup/openrgb_scimitar_elite_patch.diff` (Scimitar RGB Elite
+mouse support, see below).
 
 1. **Device registration** — adds PID `0x1BC6` to the Corsair V2 device table
    with the same HID detector, zone layout, and keymap as the K70 RGB PRO,
@@ -128,8 +147,88 @@ below).
 The build output lands at `setup/openrgb-corsairmanager` (what
 `setup_corsairmanager.sh` installs). Neither that binary nor the
 `setup/openrgb-source/` tree it's built from is committed to this repo
-(both are gitignored) — the two patch files above are the source of truth,
-and the Installation steps rebuild the binary fresh from them.
+(both are gitignored) — the patch files above are the source of truth, and
+the Installation steps rebuild the binary fresh from them.
+
+### Scimitar RGB Elite mouse support
+
+The Scimitar RGB Elite (`1B1C:1BE3`) turned out to speak the same "Corsair
+V2 Peripheral" protocol as the K70 — confirmed by pulling its raw USB HID
+report descriptors, which showed interfaces 1 and 2 both using vendor usage
+page `0xFF42`, the same page the keyboard's interface 1 uses. Interface 1
+(bidirectional, 128-byte reports) is used as the lighting control channel,
+matching its role on every other device in this protocol family. Interface 2
+(input-only, 64-byte reports) isn't part of the RGB protocol at all — it
+turned out to be the numberpad grid's raw button-state channel; see
+"Numberpad macro daemon" below.
+
+The mouse has **5 independently addressable lighting zones**, found by
+setting each to a distinct color and visually confirming which physical LED
+responded (the same iterative, hands-on process used for the keyboard's
+packet-size fix — the zone layout isn't documented anywhere and can't be
+derived from the USB descriptors alone):
+
+| Zone | Physical location |
+|---|---|
+| `Logo` | The Corsair logo |
+| `Scroll Wheel` | Scroll wheel |
+| `Front Light` | A front-facing light (purpose, e.g. DPI-stage indicator, not confirmed) |
+| `Buttons` | The whole 12-button side numberpad grid, lit as one group |
+| `Side Light` | A separate accent light near the buttons |
+
+Registered via `DetectCorsairV2HardwareControllers` (matching the Katar
+Pro's precedent — a plain wired mouse, same class the keyboard already uses
+successfully), not `DetectCorsairV2SoftwareControllers` (reserved in this
+codebase for wireless-dongle mice). Unlike the K70 OM, no packet-size quirk
+was needed — Direct mode worked correctly against this device without any
+additional fix.
+
+### Numberpad macro daemon
+
+The Scimitar's 12-button numberpad grid doesn't generate any standard input
+event — confirmed by watching `evtest` on both `/dev/input/event3` (the
+mouse's keyboard-emulation interface) and `/dev/input/event2` (its standard
+mouse-button interface) while pressing every button: both came back
+completely empty. The buttons only exist as raw HID reports on the mouse's
+vendor interface (interface 2 — the same one mentioned above), reverse-
+engineered by watching raw bytes there while pressing each button in turn:
+
+- Report layout: `byte0=0x00`, `byte1=0x02` (fixed header), then a
+  sequential bitmask — buttons 1-3 are byte2 bits 5-7 (`0x20`/`0x40`/`0x80`),
+  buttons 4-11 are byte3 bits 0-7, button 12 is byte4 bit 0.
+
+Because these presses never reach the kernel's generic input subsystem, no
+evdev-based remapping tool (`input-remapper`, `xbindkeys`, etc.) can see
+them — that was the originally planned approach, ruled out once this was
+discovered. Instead:
+
+- **`mouse_macros_daemon.py`** reads `/dev/hidraw2` directly, decodes the
+  bitmask, edge-detects button-down transitions, and fires whatever's
+  configured for that button — a keystroke sequence via `xdotool key`, or a
+  shell command via `bash -c` — reading
+  `~/.config/corsairsettings/mouse_macros.json` fresh on every press.
+- **`setup/63-corsair-mousemacros.rules`** grants read access to `hidraw2`
+  via `TAG+="uaccess"` (the same systemd-logind seat-ACL mechanism already
+  granting the desktop user access to other local devices) — scoped to your
+  desktop user, **not** `corsairmanager`. This is a new, distinct
+  capability (reading raw button state and executing commands from it) that
+  must not be added to the isolated RGB-only account — see "Security
+  isolation" above.
+- **`setup/corsairmousemacros.service`**, installed as a `systemd --user`
+  unit by `setup/setup_mousemacros.sh`, runs the daemon as your desktop
+  user because it needs your session (`DISPLAY`) to inject keystrokes and
+  run commands as you — a system account like `corsairmanager` couldn't do
+  this even if it were the right place for it.
+
+Configured via the **Mouse Macros** tab in `corsair_settings.py`: a dropdown
+per button (None / Keystroke / Command). Keystroke mode has a **Record**
+button — every key pressed while the recorder is open is captured, with
+keys held down together forming one "chord" step and releasing back to
+nothing starting the next step, so a single combo (e.g. Ctrl+C) and a
+multi-step sequence (e.g. typing "hi") are recorded the same way. Command
+mode is a plain text field. Saved to `~/.config/corsairsettings/mouse_macros.json`
+on every change, same as RGB colors — this is a single current
+configuration, not a named multi-profile system like the RGB Profiles menu.
 
 ### Headless server plugin-list crash fix
 
@@ -155,48 +254,60 @@ protocol, not just this one.
 
 ## `corsair_settings.py`
 
-A dark-themed Tkinter control panel, styled to roughly match the keyboard's
-real physical key layout and proportions (correct widths for Space, Enter,
-Shift, Backspace, Tab, Caps Lock, etc.), that:
+A dark-themed Tkinter control panel with a tab per device — a **Keyboard**
+tab styled to roughly match the keyboard's real physical key layout and
+proportions (correct widths for Space, Enter, Shift, Backspace, Tab, Caps
+Lock, etc.), a **Mouse** tab listing its zones, and a **Mouse Macros** tab
+(see "Numberpad macro daemon" above) — that:
 
-- Connects to the SDK server and renders one button per LED.
-- Lets you pick a color and paint individual keys, fill the whole board, or
-  turn it off.
-- Saves/loads/deletes named **profiles** (full-keyboard color layouts) via
-  the **Profiles** menu.
-- Persists whatever's currently lit and any saved profiles to
-  `~/.config/corsairsettings/` so they survive a restart.
-- Never talks to hardware directly — only to the SDK server over TCP.
+- Connects to the SDK server and renders one button per LED/zone, for
+  whichever of the keyboard and mouse are currently detected.
+- Lets you pick a color and paint individual keys/zones, fill the whole
+  device, or turn it off — independently per tab.
+- Saves/loads/deletes named **profiles** (per-device color layouts) via
+  the **Profiles** menu, which tracks whichever tab is currently active.
+- Lets you assign a keystroke sequence or shell command to each of the
+  mouse's 12 numberpad buttons, with a click-to-record flow for keystrokes.
+- Persists whatever's currently lit, any saved profiles, and the macro
+  configuration to `~/.config/corsairsettings/` so they survive a restart.
+- Never talks to hardware directly — only to the SDK server over TCP (the
+  macro daemon that reads raw button state is a separate process — see
+  above).
 
 ### Config files
 
 | File | Purpose |
 |---|---|
 | `~/.config/corsairsettings/keyboard_colors.json` | The live/current per-key layout, auto-saved on every change. |
-| `~/.config/corsairsettings/profiles.json` | Named, user-saved layouts, managed via the Profiles menu. |
+| `~/.config/corsairsettings/profiles.json` | Named, user-saved keyboard layouts, managed via the Profiles menu. |
+| `~/.config/corsairsettings/mouse_colors.json` | The live/current per-zone mouse layout, auto-saved on every change. |
+| `~/.config/corsairsettings/mouse_profiles.json` | Named, user-saved mouse layouts, managed via the Profiles menu. |
+| `~/.config/corsairsettings/mouse_macros.json` | The numberpad's button -> action mapping, auto-saved on every change and read by `mouse_macros_daemon.py`. |
+
+Keyboard and mouse state is kept in separate files/dicts rather than a
+shared namespace, since both devices happen to use some of the same LED
+names (e.g. `"Logo"` exists on both) and a flat shared dict would collide.
 
 ## Repository layout
 
 ```
 corsair_settings.py                    Tkinter control panel (this is the app you run)
+mouse_macros_daemon.py                 Reads raw numberpad button state, fires configured macros
 setup/
-  setup_corsairmanager.sh              Idempotent installer for the service/user/udev rule
+  setup_corsairmanager.sh              Idempotent installer for the RGB service/user/udev rule
   openrgb-corsairmanager               Built binary (gitignored; produced by Installation step 6)
   openrgb-corsairmanager.service       systemd unit (hardened, isolated account)
-  62-corsair-corsairmanager.rules      udev rule (interface-1-only access)
+  62-corsair-corsairmanager.rules      udev rule (interface-1-only access, RGB service)
   openrgb_k70_om_patch.diff            K70 OM device-support patch against upstream OpenRGB
   openrgb_headless_pluginlist_crash_fix.diff  Headless SDK-server crash fix (unrelated to K70 OM)
+  openrgb_scimitar_elite_patch.diff    Scimitar RGB Elite mouse device-support patch
   openrgb-source/                      Upstream OpenRGB source (gitignored; cloned by Installation step 3)
     PROVENANCE.md                      Exact upstream commit + patch history (present once cloned)
+  setup_mousemacros.sh                 Idempotent installer for the macro daemon service/udev rule
+  corsairmousemacros.service           systemd --user unit template (desktop-user-scoped, not corsairmanager)
+  63-corsair-mousemacros.rules         udev rule (uaccess grant to hidraw2 for the macro daemon)
 system_changes.txt                     Log of every change made to the host system
 ```
-
-## Not (yet) supported
-
-The Corsair Scimitar RGB Elite mouse (`1B1C:1BE3`) has no open-source OpenRGB
-protocol implementation for this exact revision — `corsair_settings.py`
-shows this explicitly rather than pretending to control it. Reverse-engineering
-its USB protocol (e.g. from iCUE on Windows) is deferred future work.
 
 ## Known Security Risks
 

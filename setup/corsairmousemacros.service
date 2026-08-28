@@ -1,0 +1,13 @@
+[Unit]
+Description=Corsair Scimitar numberpad macro daemon (reads raw HID reports, fires configured keystrokes/commands)
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+ExecStart=__PROJECT_DIR__/.venv/bin/python3 __PROJECT_DIR__/mouse_macros_daemon.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

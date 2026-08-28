@@ -1,1 +1,2 @@
 SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="1b1c", ENV{ID_MODEL_ID}=="1bc6", ATTRS{bInterfaceNumber}=="01", GROUP="corsairmanager", MODE="0660"
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="1b1c", ENV{ID_MODEL_ID}=="1be3", ATTRS{bInterfaceNumber}=="01", GROUP="corsairmanager", MODE="0660"

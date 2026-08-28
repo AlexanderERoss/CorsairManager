@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Corsair K70 RGB PRO Optical-Mechanical control panel.
+"""Corsair K70 RGB PRO Optical-Mechanical + Scimitar RGB Elite control panel.
 
 Talks to a local OpenRGB SDK server (expected to be running as the
 unprivileged `corsairmanager` service account, see setup/) over
 127.0.0.1:6742. Never touches /dev/hidraw directly.
 """
+import colorsys
 import json
 import os
 import tempfile
@@ -24,6 +25,16 @@ CLIENT_NAME = "CorsairSettings"
 CONFIG_DIR = Path.home() / ".config" / "corsairsettings"
 CONFIG_FILE = CONFIG_DIR / "keyboard_colors.json"
 PROFILES_FILE = CONFIG_DIR / "profiles.json"
+MOUSE_CONFIG_FILE = CONFIG_DIR / "mouse_colors.json"
+MOUSE_PROFILES_FILE = CONFIG_DIR / "mouse_profiles.json"
+MOUSE_MACROS_FILE = CONFIG_DIR / "mouse_macros.json"
+
+# The Scimitar's 12-button numberpad grid doesn't surface as standard input
+# events at all (see setup/corsairmousemacros.service) -- it only exists as
+# a raw HID bitmask on the mouse's vendor interface, buttons numbered 1-12
+# in physical reading order. This is purely the GUI's button count; the
+# actual bit-to-button decoding lives in mouse_macros_daemon.py.
+MACRO_BUTTON_COUNT = 12
 
 APP_BG = "#000000"
 SEPARATOR_BG = "#222222"
@@ -32,13 +43,23 @@ KEY_SIZE = 80           # 40px base size, twice as big
 KEY_RADIUS = 16
 KEY_BODY_COLOR = "#000000"
 
-MOUSE_UNSUPPORTED_TEXT = (
-    "Corsair Scimitar RGB Elite (PID 1B1C:1BE3) is not yet supported.\n\n"
-    "No open-source OpenRGB protocol implementation exists for this exact "
-    "device revision. Getting it working would require capturing and "
-    "reverse-engineering its USB protocol (e.g. from iCUE on Windows).\n\n"
-    "This is separate, deferred future work."
-)
+MOUSE_ZONE_HEIGHT = 60
+MOUSE_ZONE_GAP = 6
+MOUSE_ZONE_MIN_WIDTH = 80
+MOUSE_ZONE_TEXT_PADDING = 32
+
+# Zone display names, after stripping OpenRGB's auto-appended single-LED
+# index (see _mouse_zone_label): the actual LED name from the device/patch
+# stays "Buttons" (that's the key used for persistence and profiles), but
+# it's shown here as "Numberpad", which is what it actually is physically.
+MOUSE_ZONE_LABEL_OVERRIDES = {"Buttons": "Numberpad"}
+
+# Key/zone labels are rendered in the LED's own color against a black button
+# body (see RoundedKeyButton) -- when a light is off or very dark, that text
+# becomes unreadable. Floor its lightness so labels stay legible, keeping
+# the original hue (and shifting toward gray for colors with no hue, e.g.
+# black/off, which is the readable result you'd want there too).
+MIN_TEXT_LUMINANCE = 80 / 255
 
 
 def hex_to_rgbcolor(hex_str):
@@ -49,20 +70,47 @@ def rgbcolor_to_hex(color):
     return f"#{color.red:02x}{color.green:02x}{color.blue:02x}"
 
 
+def readable_text_color(hex_str):
+    r, g, b = (int(hex_str[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    if l >= MIN_TEXT_LUMINANCE:
+        return hex_str
+    r, g, b = colorsys.hls_to_rgb(h, MIN_TEXT_LUMINANCE, s)
+    return f"#{round(r * 255):02x}{round(g * 255):02x}{round(b * 255):02x}"
+
+
+def mouse_zone_label(led_name):
+    # OpenRGB auto-suffixes single-LED zone names with an index (e.g. "Logo"
+    # -> "Logo 0"); strip it for display since every mouse zone here has
+    # exactly one LED under its name, so the index carries no information.
+    prefix, _, suffix = led_name.rpartition(" ")
+    name = prefix if prefix and suffix.isdigit() else led_name
+    return MOUSE_ZONE_LABEL_OVERRIDES.get(name, name)
+
+
 class OpenRGBConnection:
+    """Holds the SDK client plus whichever supported devices (keyboard,
+    mouse) are currently present on the server. Devices are looked up by
+    kind ("keyboard"/"mouse") so callers can drive either through the same
+    connect/safe_call/disconnect lifecycle without caring which is active.
+    """
+
     def __init__(self, host=OPENRGB_HOST, port=OPENRGB_PORT):
         self.host = host
         self.port = port
         self.client = None
-        self.device = None
+        self.devices = {}  # kind -> RGBController device object
         self.last_error = None
 
     def is_connected(self):
-        return self.client is not None and self.device is not None
+        return self.client is not None
+
+    def device(self, kind):
+        return self.devices.get(kind)
 
     def connect(self):
         self.client = None
-        self.device = None
+        self.devices = {}
         # Note: deliberately no raw-socket "preflight" probe here. Opening a
         # bare TCP connection to the OpenRGB server and closing it without
         # completing its handshake reliably segfaults the server (observed
@@ -75,7 +123,7 @@ class OpenRGBConnection:
             # in v4), which reliably segfaults this OpenRGB server build's
             # NetworkServer::SendReply_PluginList (confirmed via gdb
             # backtrace) -- a genuine upstream bug, not something introduced
-            # by our PID patch. Everything this app needs (device/LED/zone
+            # by our PID patches. Everything this app needs (device/LED/zone
             # data, profiles) is available on protocol version 3.
             client = OpenRGBClient(
                 address=self.host, port=self.port, name=CLIENT_NAME,
@@ -89,13 +137,17 @@ class OpenRGBConnection:
             return False
 
         keyboards = [d for d in client.devices if d.type == DeviceType.KEYBOARD]
-        if not keyboards:
-            self.last_error = "No keyboard detected — is it plugged in?"
+        mice = [d for d in client.devices if d.type == DeviceType.MOUSE]
+        if not keyboards and not mice:
+            self.last_error = "No supported device detected — is anything plugged in?"
             client.disconnect()
             return False
 
         self.client = client
-        self.device = keyboards[0]
+        if keyboards:
+            self.devices["keyboard"] = keyboards[0]
+        if mice:
+            self.devices["mouse"] = mice[0]
         self.last_error = None
         return True
 
@@ -106,7 +158,7 @@ class OpenRGBConnection:
             except Exception:
                 pass
         self.client = None
-        self.device = None
+        self.devices = {}
 
     def safe_call(self, fn, *args, **kwargs):
         if not self.is_connected():
@@ -115,7 +167,7 @@ class OpenRGBConnection:
             return fn(*args, **kwargs)
         except Exception as e:
             self.last_error = f"Lost connection: {e}"
-            self.device = None
+            self.devices = {}
             self.client = None
             return None
 
@@ -178,6 +230,48 @@ class ProfileStore:
             raise
 
 
+class MacroStore:
+    """Persists the numberpad's button -> action mapping. Read independently
+    by mouse_macros_daemon.py at runtime -- this class only owns the GUI's
+    side of reading/writing the file, matching ColorStore/ProfileStore's
+    pattern. Keys are button numbers as strings ("1".."12"); an unconfigured
+    button is simply absent, not stored as a "none" entry.
+    """
+
+    def __init__(self, path=MOUSE_MACROS_FILE):
+        self.path = path
+
+    def load(self):
+        try:
+            with open(self.path, "r") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def save(self, macros):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=self.path.parent, prefix=".tmp-")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(macros, f, indent=2)
+            os.replace(tmp_path, self.path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+
+def format_chord(keys):
+    return "+".join(keys)
+
+
+def format_sequence(sequence):
+    return ", ".join(format_chord(chord) for chord in sequence)
+
+
 class RoundedKeyButton(tk.Canvas):
     def __init__(self, master, text, width, height, bg_color, fg_color, command):
         super().__init__(master, width=width, height=height, bg=master.cget("bg"),
@@ -188,7 +282,8 @@ class RoundedKeyButton(tk.Canvas):
         self._rect_id = self.create_polygon(points, smooth=True, fill=bg_color, outline=bg_color)
         lines, font = self._fit_text(text, width)
         self._text_id = self.create_text(width / 2, height / 2, text="\n".join(lines),
-                                          fill=fg_color, font=font, justify="center")
+                                          fill=readable_text_color(fg_color), font=font,
+                                          justify="center")
         self.bind("<Button-1>", lambda _e: self._command())
 
     @staticmethod
@@ -241,7 +336,7 @@ class RoundedKeyButton(tk.Canvas):
 
     def set_colors(self, bg_color, fg_color):
         self.itemconfigure(self._rect_id, fill=bg_color, outline=bg_color)
-        self.itemconfigure(self._text_id, fill=fg_color)
+        self.itemconfigure(self._text_id, fill=readable_text_color(fg_color))
 
 
 # Physical layout of a typical full-size ANSI keyboard, expressed as rows of
@@ -382,13 +477,294 @@ class KeyboardGridFrame(tk.Frame):
         self.enabled = enabled
 
 
-class MouseTabFrame(ttk.Frame):
-    def __init__(self, master):
+class MouseZoneFrame(tk.Frame):
+    """Same public API as KeyboardGridFrame (build_placeholder,
+    build_from_device, set_key_color, set_all_colors, set_enabled) so App
+    can drive either through identical code, but laid out as a simple
+    vertical stack of zone buttons -- a mouse has a handful of named zones
+    (Logo, Scroll Wheel, Buttons, ...), not a dense key matrix, so it needs
+    no LAYOUT_TEMPLATE-style position table.
+    """
+
+    def __init__(self, master, on_zone_click):
+        super().__init__(master, bg=SEPARATOR_BG)
+        self.on_zone_click = on_zone_click
+        self.buttons_by_index = {}
+        self.enabled = True
+
+    def _clear(self):
+        for child in self.winfo_children():
+            child.destroy()
+        self.buttons_by_index = {}
+        self.configure(width=0, height=0)
+
+    def build_placeholder(self, message):
+        self._clear()
+        label = tk.Label(self, text=message, justify="center", anchor="center",
+                          bg=SEPARATOR_BG, fg=FG_TEXT, wraplength=400)
+        label.grid(row=0, column=0, padx=40, pady=40)
+
+    def build_from_device(self, device):
+        self._clear()
+        if not device.leds:
+            self.build_placeholder("No LEDs reported by device.")
+            return
+
+        y = 0
+        max_x = 0
+        for idx, led in enumerate(device.leds):
+            color_hex = rgbcolor_to_hex(led.colors[0])
+            label = mouse_zone_label(led.name)
+            width = max(
+                RoundedKeyButton._measure(label, 11) + MOUSE_ZONE_TEXT_PADDING,
+                MOUSE_ZONE_MIN_WIDTH,
+            )
+            btn = RoundedKeyButton(
+                self, text=label, width=width, height=MOUSE_ZONE_HEIGHT,
+                bg_color=KEY_BODY_COLOR, fg_color=color_hex,
+                command=lambda i=idx: self._handle_click(i),
+            )
+            btn.place(x=0, y=y)
+            self.buttons_by_index.setdefault(idx, []).append(btn)
+            max_x = max(max_x, width)
+            y += MOUSE_ZONE_HEIGHT + MOUSE_ZONE_GAP
+
+        self.configure(width=max_x, height=y)
+
+    def _handle_click(self, led_idx):
+        if not self.enabled:
+            return
+        self.on_zone_click(led_idx)
+
+    def set_key_color(self, led_idx, hex_color):
+        for btn in self.buttons_by_index.get(led_idx, []):
+            btn.set_colors(KEY_BODY_COLOR, hex_color)
+
+    def set_all_colors(self, hex_color):
+        for buttons in self.buttons_by_index.values():
+            for btn in buttons:
+                btn.set_colors(KEY_BODY_COLOR, hex_color)
+
+    def set_enabled(self, enabled):
+        self.enabled = enabled
+
+
+MACRO_TYPE_NONE = "None"
+MACRO_TYPE_KEYS = "Keystroke"
+MACRO_TYPE_COMMAND = "Command"
+MACRO_TYPES = [MACRO_TYPE_NONE, MACRO_TYPE_KEYS, MACRO_TYPE_COMMAND]
+
+
+class MacroRecorderDialog(tk.Toplevel):
+    """Modal recorder: every key pressed while this dialog is open is
+    captured. Keys held down together form one "chord" step; releasing
+    back to nothing ends that step and starts listening for the next one
+    -- so a single combo (Ctrl+C) and a multi-step sequence (type "hi")
+    are recorded through the same mechanism. Sets .result to the finished
+    sequence on Done, leaves it None on Cancel/close.
+    """
+
+    def __init__(self, master, initial_sequence=None):
         super().__init__(master)
-        label = ttk.Label(
-            self, text=MOUSE_UNSUPPORTED_TEXT, justify="left", wraplength=480
+        self.title("Record Macro")
+        self.configure(bg=APP_BG)
+        self.resizable(False, False)
+
+        self.sequence = [list(chord) for chord in (initial_sequence or [])]
+        self.result = None
+        self._held = set()
+        self._chord_accum = set()
+
+        ttk.Label(
+            self,
+            text="Press keys now. Keys held together become one step;\n"
+                 "release them to start the next step in the sequence.",
+            justify="center",
+        ).pack(padx=20, pady=(16, 8))
+
+        self.preview_var = tk.StringVar(value=format_sequence(self.sequence) or "(nothing recorded yet)")
+        ttk.Label(self, textvariable=self.preview_var, wraplength=360, justify="center").pack(
+            padx=20, pady=4
         )
-        label.pack(padx=30, pady=30, anchor="center")
+
+        btns = ttk.Frame(self)
+        btns.pack(pady=(8, 16))
+        ttk.Button(btns, text="Clear", command=self._clear).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="left", padx=4)
+        ttk.Button(btns, text="Done", command=self._done).pack(side="left", padx=4)
+
+        self.bind("<KeyPress>", self._on_key_press)
+        self.bind("<KeyRelease>", self._on_key_release)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        self.transient(master)
+        self.grab_set()
+        self.focus_set()
+
+    def _on_key_press(self, event):
+        self._held.add(event.keysym)
+        self._chord_accum.add(event.keysym)
+
+    def _on_key_release(self, event):
+        self._held.discard(event.keysym)
+        if not self._held and self._chord_accum:
+            self.sequence.append(sorted(self._chord_accum))
+            self._chord_accum = set()
+            self.preview_var.set(format_sequence(self.sequence) or "(nothing recorded yet)")
+
+    def _clear(self):
+        self.sequence = []
+        self._chord_accum = set()
+        self.preview_var.set("(nothing recorded yet)")
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+    def _done(self):
+        self.result = self.sequence
+        self.destroy()
+
+
+class MacroConfigFrame(tk.Frame):
+    """One row per numberpad button: a dropdown choosing what it does
+    (nothing / a recorded keystroke sequence / a shell command), plus that
+    action's editor. Calls on_change(config_dict) after every edit so the
+    caller can persist immediately, matching how RGB colors auto-save.
+    """
+
+    def __init__(self, master, on_change):
+        super().__init__(master, bg=SEPARATOR_BG)
+        self.on_change = on_change
+        self._rows = {}
+        self._build_rows()
+
+    def _build_rows(self):
+        for num in range(1, MACRO_BUTTON_COUNT + 1):
+            row = ttk.Frame(self)
+            row.grid(row=num - 1, column=0, sticky="w", padx=10, pady=4)
+
+            ttk.Label(row, text=f"Button {num}", width=10).pack(side="left")
+
+            type_var = tk.StringVar(value=MACRO_TYPE_NONE)
+            command_var = tk.StringVar(value="")
+            editor_area = ttk.Frame(row)
+
+            combo = ttk.Combobox(
+                row, textvariable=type_var, values=MACRO_TYPES, state="readonly", width=11,
+            )
+            combo.pack(side="left", padx=(0, 10))
+            editor_area.pack(side="left")
+
+            self._rows[num] = {
+                "type_var": type_var,
+                "command_var": command_var,
+                "editor_area": editor_area,
+                "sequence": [],
+                "preview_var": None,
+            }
+
+            # Registered once, unconditionally -- fires whenever the command
+            # text changes regardless of whether this row is currently
+            # showing the command editor.
+            command_var.trace_add("write", lambda *_a, n=num: self._notify_change())
+            combo.bind("<<ComboboxSelected>>", lambda _e, n=num: self._rebuild_editor(n))
+            self._rebuild_editor(num)
+
+    def _rebuild_editor(self, button_num):
+        state = self._rows[button_num]
+        for child in state["editor_area"].winfo_children():
+            child.destroy()
+
+        kind = state["type_var"].get()
+        if kind == MACRO_TYPE_KEYS:
+            preview_var = tk.StringVar(value=format_sequence(state["sequence"]) or "(none recorded)")
+            state["preview_var"] = preview_var
+            ttk.Label(state["editor_area"], textvariable=preview_var, width=32).pack(
+                side="left", padx=(0, 6)
+            )
+            ttk.Button(
+                state["editor_area"], text="Record",
+                command=lambda n=button_num: self._record(n),
+            ).pack(side="left")
+        elif kind == MACRO_TYPE_COMMAND:
+            ttk.Entry(state["editor_area"], textvariable=state["command_var"], width=42).pack(
+                side="left"
+            )
+        self._notify_change()
+
+    def _record(self, button_num):
+        state = self._rows[button_num]
+        dialog = MacroRecorderDialog(self, initial_sequence=state["sequence"])
+        self.wait_window(dialog)
+        if dialog.result is not None:
+            state["sequence"] = dialog.result
+            state["preview_var"].set(format_sequence(state["sequence"]) or "(none recorded)")
+            self._notify_change()
+
+    def _notify_change(self):
+        if self.on_change:
+            self.on_change(self.export_config())
+
+    def export_config(self):
+        config = {}
+        for num, state in self._rows.items():
+            kind = state["type_var"].get()
+            if kind == MACRO_TYPE_KEYS and state["sequence"]:
+                config[str(num)] = {"type": "keys", "sequence": state["sequence"]}
+            elif kind == MACRO_TYPE_COMMAND and state["command_var"].get().strip():
+                config[str(num)] = {"type": "command", "command": state["command_var"].get().strip()}
+        return config
+
+    def load_config(self, config):
+        for num, state in self._rows.items():
+            entry = config.get(str(num))
+            state["sequence"] = []
+            state["command_var"].set("")
+            if entry is None:
+                state["type_var"].set(MACRO_TYPE_NONE)
+            elif entry.get("type") == "keys":
+                state["type_var"].set(MACRO_TYPE_KEYS)
+                state["sequence"] = entry.get("sequence", [])
+            elif entry.get("type") == "command":
+                state["type_var"].set(MACRO_TYPE_COMMAND)
+                state["command_var"].set(entry.get("command", ""))
+            else:
+                state["type_var"].set(MACRO_TYPE_NONE)
+            self._rebuild_editor(num)
+
+
+class DeviceTab:
+    """Bundles everything App needs to drive one device (keyboard or
+    mouse) through the shared color-action code path: its UI frame, its
+    persistence stores, and its live per-device state (LED colors, current
+    mode, loaded profiles). App holds one of these per kind and routes
+    every action through whichever tab is currently selected.
+    """
+
+    def __init__(self, kind, label, frame, color_store, profile_store):
+        self.kind = kind
+        self.label = label
+        self.frame = frame
+        self.color_store = color_store
+        self.profile_store = profile_store
+        self.led_colors = {}
+        self.current_mode = None
+        self.profiles = {}
+
+    def load_persisted(self):
+        store_data = self.color_store.load()
+        self.led_colors = dict(store_data.get("leds", {}))
+        self.profiles = self.profile_store.load()
+
+    def persist_colors(self, current_color_hex):
+        self.color_store.save({
+            "leds": self.led_colors,
+            "current_color": current_color_hex,
+        })
+
+
+NOTEBOOK_TAB_KINDS = ["keyboard", "mouse", "macros"]
 
 
 class App(tk.Tk):
@@ -399,18 +775,19 @@ class App(tk.Tk):
         self._apply_dark_theme()
 
         self.connection = OpenRGBConnection()
-        self.color_store = ColorStore()
-        store_data = self.color_store.load()
-        self.led_colors = dict(store_data.get("leds", {}))
-        self.current_color_hex = store_data.get("current_color", "#ffffff")
-        self._current_mode = None
-
-        self.profile_store = ProfileStore()
-        self.profiles = self.profile_store.load()
+        self.current_color_hex = "#ffffff"
 
         self._build_menu()
         self._build_toolbar()
         self._build_body()
+
+        # Load whatever each tab's initial color came from its own store
+        # (kept independent so keyboard/mouse never share a "current_color").
+        self.current_color_hex = self.tabs["keyboard"].color_store.load().get(
+            "current_color", "#ffffff"
+        )
+        self.swatch.itemconfigure(self.swatch_rect, fill=self.current_color_hex)
+
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._autosize()
 
@@ -454,7 +831,6 @@ class App(tk.Tk):
             label="Save Current as Profile...", command=self.save_profile
         )
         self.profiles_menu.add_separator()
-        self._rebuild_profiles_menu()
         menubar.add_cascade(label="Profiles", menu=self.profiles_menu)
 
         self.config(menu=menubar)
@@ -462,11 +838,13 @@ class App(tk.Tk):
     def _rebuild_profiles_menu(self):
         self.profiles_menu.delete(2, "end")
 
-        if not self.profiles:
+        tab = self._active_tab()
+        profiles = tab.profiles if tab is not None else {}
+        if not profiles:
             self.profiles_menu.add_command(label="(no saved profiles)", state="disabled")
             return
 
-        for name in sorted(self.profiles.keys()):
+        for name in sorted(profiles.keys()):
             entry_menu = self._make_menu(self.profiles_menu)
             entry_menu.add_command(label="Load", command=lambda n=name: self.load_profile(n))
             entry_menu.add_command(label="Delete", command=lambda n=name: self.delete_profile(n))
@@ -505,16 +883,72 @@ class App(tk.Tk):
         ttk.Label(bar, textvariable=self.mode_var).pack(side="right")
 
     def _build_body(self):
-        notebook = ttk.Notebook(self)
-        notebook.pack(side="top", fill="both", expand=True, padx=8, pady=(0, 8))
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(side="top", fill="both", expand=True, padx=8, pady=(0, 8))
 
-        keyboard_tab = ttk.Frame(notebook)
-        self.grid_frame = KeyboardGridFrame(keyboard_tab, on_key_click=self.paint_key)
-        self.grid_frame.pack(padx=10, pady=10, anchor="nw")
-        notebook.add(keyboard_tab, text="Keyboard")
+        keyboard_tab_frame = ttk.Frame(self.notebook)
+        keyboard_grid = KeyboardGridFrame(keyboard_tab_frame, on_key_click=self.paint_key)
+        keyboard_grid.pack(padx=10, pady=10, anchor="nw")
+        self.notebook.add(keyboard_tab_frame, text="Keyboard")
 
-        mouse_tab = MouseTabFrame(notebook)
-        notebook.add(mouse_tab, text="Mouse (Unsupported)")
+        mouse_tab_frame = ttk.Frame(self.notebook)
+        mouse_zones = MouseZoneFrame(mouse_tab_frame, on_zone_click=self.paint_key)
+        mouse_zones.pack(padx=10, pady=10, anchor="nw")
+        self.notebook.add(mouse_tab_frame, text="Mouse")
+
+        macros_tab_frame = ttk.Frame(self.notebook)
+        self.macro_store = MacroStore()
+        self.macro_frame = MacroConfigFrame(macros_tab_frame, on_change=self._on_macros_changed)
+        self.macro_frame.pack(padx=10, pady=10, anchor="nw")
+        self.macro_frame.load_config(self.macro_store.load())
+        self.notebook.add(macros_tab_frame, text="Mouse Macros")
+
+        self.tabs = {
+            "keyboard": DeviceTab(
+                "keyboard", "Keyboard", keyboard_grid,
+                ColorStore(CONFIG_FILE), ProfileStore(PROFILES_FILE),
+            ),
+            "mouse": DeviceTab(
+                "mouse", "Mouse", mouse_zones,
+                ColorStore(MOUSE_CONFIG_FILE), ProfileStore(MOUSE_PROFILES_FILE),
+            ),
+        }
+        for tab in self.tabs.values():
+            tab.load_persisted()
+        self.active_kind = "keyboard"
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+    # ---- active-tab routing --------------------------------------------
+
+    def _on_tab_changed(self, _event=None):
+        index = self.notebook.index(self.notebook.select())
+        self.active_kind = NOTEBOOK_TAB_KINDS[index]
+        self._rebuild_profiles_menu()
+        self._refresh_mode_label()
+        self._refresh_status_for_active_tab()
+
+    def _active_tab(self):
+        # None on the Macros tab, which isn't a device tab and has no
+        # associated DeviceTab (color state, mode, profiles).
+        return self.tabs.get(self.active_kind)
+
+    def _active_device(self):
+        if self.active_kind not in self.tabs:
+            return None
+        return self.connection.device(self.active_kind)
+
+    def _refresh_status_for_active_tab(self):
+        tab = self._active_tab()
+        if tab is None:
+            self.status_var.set("● Macro configuration (not device-specific)")
+            return
+        device = self._active_device()
+        if device is not None:
+            self.status_var.set(f"● Connected to {device.name}")
+        elif self.connection.is_connected():
+            self.status_var.set(f"● Connected — no {tab.label.lower()} detected")
+        else:
+            self.status_var.set(f"● Disconnected: {self.connection.last_error}")
 
     # ---- connection --------------------------------------------------
 
@@ -522,59 +956,64 @@ class App(tk.Tk):
         self.status_var.set("Connecting...")
         self.update_idletasks()
         ok = self.connection.connect()
-        self._current_mode = None
-        if ok:
-            self.status_var.set(f"● Connected to {self.connection.device.name}")
-            self.grid_frame.build_from_device(self.connection.device)
-            self.grid_frame.set_enabled(True)
-            self.apply_saved_layout()
-            self._refresh_mode_label()
-        else:
-            self.status_var.set(f"● Disconnected: {self.connection.last_error}")
-            self.grid_frame.build_placeholder(
-                f"Not connected.\n\n{self.connection.last_error}\n\n"
-                "Click Reconnect once the OpenRGB service is running and "
-                "the keyboard is plugged in."
-            )
+        for tab in self.tabs.values():
+            tab.current_mode = None
+
+        for kind, tab in self.tabs.items():
+            device = self.connection.device(kind)
+            if device is not None:
+                tab.frame.build_from_device(device)
+                tab.frame.set_enabled(True)
+                self._apply_saved_layout(tab, device)
+            else:
+                reason = self.connection.last_error if not ok else f"No {tab.label.lower()} detected."
+                tab.frame.build_placeholder(
+                    f"Not connected.\n\n{reason}\n\n"
+                    "Click Reconnect once the OpenRGB service is running and "
+                    f"the {tab.label.lower()} is plugged in."
+                )
+                tab.frame.set_enabled(False)
+
+        self._refresh_status_for_active_tab()
+        self._refresh_mode_label()
+        self._rebuild_profiles_menu()
         self._autosize()
 
     def on_connection_lost(self, reason):
         self.status_var.set(f"● Disconnected: {reason}")
-        self.grid_frame.set_enabled(False)
+        for tab in self.tabs.values():
+            tab.frame.set_enabled(False)
 
     def _refresh_mode_label(self):
-        if self.connection.is_connected():
-            self.mode_var.set(f"Mode: {self._current_mode or 'unknown'}")
+        tab = self._active_tab()
+        if self._active_device() is not None:
+            self.mode_var.set(f"Mode: {tab.current_mode or 'unknown'}")
         else:
             self.mode_var.set("Mode: —")
 
-    def ensure_direct_mode(self):
-        if not self.connection.is_connected():
+    def ensure_direct_mode(self, tab, device):
+        if tab.current_mode == "Direct":
             return
-        if self._current_mode == "Direct":
-            return
-        result_ok = self.connection.safe_call(
-            self.connection.device.set_mode, "Direct"
-        )
+        self.connection.safe_call(device.set_mode, "Direct")
         if not self.connection.is_connected():
             self.on_connection_lost(self.connection.last_error)
             return
-        self._current_mode = "Direct"
+        tab.current_mode = "Direct"
         self._refresh_mode_label()
 
     def set_static(self):
-        if not self.connection.is_connected():
+        tab = self._active_tab()
+        device = self._active_device()
+        if device is None:
             return
-        self.connection.safe_call(
-            self.connection.device.set_mode, "Static", save=True
-        )
+        self.connection.safe_call(device.set_mode, "Static", save=True)
         if not self.connection.is_connected():
             self.on_connection_lost(self.connection.last_error)
             return
-        self._current_mode = "Static"
+        tab.current_mode = "Static"
         self._refresh_mode_label()
         self.status_var.set(
-            "● Connected — Static mode set. Click any key to resume per-key editing."
+            "● Connected — Static mode set. Click any zone to resume per-zone editing."
         )
 
     # ---- color actions --------------------------------------------------
@@ -587,58 +1026,66 @@ class App(tk.Tk):
         self.swatch.itemconfigure(self.swatch_rect, fill=hex_color)
 
     def paint_key(self, led_idx):
-        if not self.connection.is_connected():
+        tab = self._active_tab()
+        device = self._active_device()
+        if device is None:
             self.status_var.set("● Not connected — click Reconnect first")
             return
-        self.ensure_direct_mode()
+        self.ensure_direct_mode(tab, device)
         if not self.connection.is_connected():
             return
-        led = self.connection.device.leds[led_idx]
+        led = device.leds[led_idx]
         self.connection.safe_call(led.set_color, hex_to_rgbcolor(self.current_color_hex))
         if not self.connection.is_connected():
             self.on_connection_lost(self.connection.last_error)
             return
-        self.grid_frame.set_key_color(led_idx, self.current_color_hex)
-        self.led_colors[led.name] = self.current_color_hex
-        self.persist()
+        tab.frame.set_key_color(led_idx, self.current_color_hex)
+        tab.led_colors[led.name] = self.current_color_hex
+        tab.persist_colors(self.current_color_hex)
 
     def fill_all(self):
-        if not self.connection.is_connected():
+        tab = self._active_tab()
+        device = self._active_device()
+        if device is None:
             self.status_var.set("● Not connected — click Reconnect first")
             return
-        self.ensure_direct_mode()
+        self.ensure_direct_mode(tab, device)
         if not self.connection.is_connected():
             return
-        device = self.connection.device
         colors = [hex_to_rgbcolor(self.current_color_hex)] * len(device.leds)
         self.connection.safe_call(device.set_colors, colors)
         if not self.connection.is_connected():
             self.on_connection_lost(self.connection.last_error)
             return
-        self.grid_frame.set_all_colors(self.current_color_hex)
-        self.led_colors = {led.name: self.current_color_hex for led in device.leds}
-        self.persist()
+        tab.frame.set_all_colors(self.current_color_hex)
+        tab.led_colors = {led.name: self.current_color_hex for led in device.leds}
+        tab.persist_colors(self.current_color_hex)
 
     def clear_all(self):
-        if not self.connection.is_connected():
+        tab = self._active_tab()
+        device = self._active_device()
+        if device is None:
             self.status_var.set("● Not connected — click Reconnect first")
             return
-        self.ensure_direct_mode()
+        self.ensure_direct_mode(tab, device)
         if not self.connection.is_connected():
             return
-        device = self.connection.device
         colors = [hex_to_rgbcolor("#000000")] * len(device.leds)
         self.connection.safe_call(device.set_colors, colors)
         if not self.connection.is_connected():
             self.on_connection_lost(self.connection.last_error)
             return
-        self.grid_frame.set_all_colors("#000000")
-        self.led_colors = {led.name: "#000000" for led in device.leds}
-        self.persist()
+        tab.frame.set_all_colors("#000000")
+        tab.led_colors = {led.name: "#000000" for led in device.leds}
+        tab.persist_colors(self.current_color_hex)
 
     # ---- profiles --------------------------------------------------
 
     def save_profile(self):
+        tab = self._active_tab()
+        if tab is None:
+            self.status_var.set("● Select the Keyboard or Mouse tab to save a profile")
+            return
         name = simpledialog.askstring(
             "Save Profile", "Profile name:", parent=self
         )
@@ -647,41 +1094,43 @@ class App(tk.Tk):
         name = name.strip()
         if not name:
             return
-        if name in self.profiles and not messagebox.askyesno(
+        if name in tab.profiles and not messagebox.askyesno(
             "Overwrite Profile", f'A profile named "{name}" already exists. Overwrite it?',
             parent=self,
         ):
             return
-        self.profiles[name] = {"leds": dict(self.led_colors)}
-        self.profile_store.save(self.profiles)
+        tab.profiles[name] = {"leds": dict(tab.led_colors)}
+        tab.profile_store.save(tab.profiles)
         self._rebuild_profiles_menu()
-        self.status_var.set(f'● Saved profile "{name}"' if self.connection.is_connected()
+        self.status_var.set(f'● Saved profile "{name}"' if self._active_device() is not None
                              else f'● Disconnected — saved profile "{name}"')
 
     def delete_profile(self, name):
-        if name not in self.profiles:
+        tab = self._active_tab()
+        if name not in tab.profiles:
             return
         if not messagebox.askyesno(
             "Delete Profile", f'Delete profile "{name}"? This cannot be undone.',
             parent=self,
         ):
             return
-        del self.profiles[name]
-        self.profile_store.save(self.profiles)
+        del tab.profiles[name]
+        tab.profile_store.save(tab.profiles)
         self._rebuild_profiles_menu()
         self.status_var.set(f'● Deleted profile "{name}"')
 
     def load_profile(self, name):
-        profile = self.profiles.get(name)
+        tab = self._active_tab()
+        profile = tab.profiles.get(name)
         if profile is None:
             return
-        if not self.connection.is_connected():
+        device = self._active_device()
+        if device is None:
             self.status_var.set("● Not connected — click Reconnect first")
             return
-        self.ensure_direct_mode()
+        self.ensure_direct_mode(tab, device)
         if not self.connection.is_connected():
             return
-        device = self.connection.device
         saved_leds = profile.get("leds", {})
         colors = []
         for led in device.leds:
@@ -692,29 +1141,27 @@ class App(tk.Tk):
             self.on_connection_lost(self.connection.last_error)
             return
         for idx, color in enumerate(colors):
-            self.grid_frame.set_key_color(idx, rgbcolor_to_hex(color))
-        self.led_colors = {led.name: rgbcolor_to_hex(c) for led, c in zip(device.leds, colors)}
-        self.persist()
+            tab.frame.set_key_color(idx, rgbcolor_to_hex(color))
+        tab.led_colors = {led.name: rgbcolor_to_hex(c) for led, c in zip(device.leds, colors)}
+        tab.persist_colors(self.current_color_hex)
         self.status_var.set(f'● Connected — loaded profile "{name}"')
+
+    # ---- macros --------------------------------------------------
+
+    def _on_macros_changed(self, config):
+        self.macro_store.save(config)
 
     # ---- persistence --------------------------------------------------
 
-    def persist(self):
-        self.color_store.save({
-            "leds": self.led_colors,
-            "current_color": self.current_color_hex,
-        })
-
-    def apply_saved_layout(self):
-        device = self.connection.device
+    def _apply_saved_layout(self, tab, device):
         colors = []
         for led in device.leds:
-            saved = self.led_colors.get(led.name)
+            saved = tab.led_colors.get(led.name)
             if saved is not None:
                 colors.append(hex_to_rgbcolor(saved))
             else:
                 colors.append(led.colors[0])
-        self.ensure_direct_mode()
+        self.ensure_direct_mode(tab, device)
         if not self.connection.is_connected():
             return
         self.connection.safe_call(device.set_colors, colors)
@@ -722,9 +1169,9 @@ class App(tk.Tk):
             self.on_connection_lost(self.connection.last_error)
             return
         for idx, color in enumerate(colors):
-            self.grid_frame.set_key_color(idx, rgbcolor_to_hex(color))
+            tab.frame.set_key_color(idx, rgbcolor_to_hex(color))
         # Rebuild led_colors from what we just applied, keyed by name.
-        self.led_colors = {led.name: rgbcolor_to_hex(c) for led, c in zip(device.leds, colors)}
+        tab.led_colors = {led.name: rgbcolor_to_hex(c) for led, c in zip(device.leds, colors)}
 
     # ---- shutdown --------------------------------------------------
 
