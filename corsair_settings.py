@@ -1192,13 +1192,20 @@ class App(tk.Tk):
         return self.connection.device(self.active_kind)
 
     def _refresh_status_for_active_tab(self):
-        tab = self._active_tab()
+        # The Macros tab isn't a DeviceTab (no color state, mode, or RGB
+        # profiles of its own -- see _active_tab()), but it's still tied
+        # to one physical device: mouse_macros_daemon.py reads the same
+        # mouse's numberpad interface, and every macro it fires only ever
+        # affects that mouse. Reflect the mouse's own connection status
+        # here rather than a generic "not device-specific" message.
+        tab = self.tabs["mouse"] if self.active_kind == "macros" else self._active_tab()
         if tab is None:
             self.status_var.set("● Macro configuration (not device-specific)")
             return
-        device = self._active_device()
+        device = self.connection.device(tab.kind)
+        suffix = " (macros)" if self.active_kind == "macros" else ""
         if device is not None:
-            self.status_var.set(f"● Connected to {device.name}")
+            self.status_var.set(f"● Connected to {device.name}{suffix}")
         elif self.connection.is_connected():
             self.status_var.set(f"● Connected — no {tab.label.lower()} detected")
         else:
