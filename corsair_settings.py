@@ -774,9 +774,6 @@ class DeviceTab:
         })
 
 
-NOTEBOOK_TAB_KINDS = ["keyboard", "mouse", "macros"]
-
-
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -896,22 +893,36 @@ class App(tk.Tk):
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(side="top", fill="both", expand=True, padx=8, pady=(0, 8))
 
-        keyboard_tab_frame = ttk.Frame(self.notebook)
-        keyboard_grid = KeyboardGridFrame(keyboard_tab_frame, on_key_click=self.paint_key)
+        self.keyboard_tab_frame = ttk.Frame(self.notebook)
+        keyboard_grid = KeyboardGridFrame(self.keyboard_tab_frame, on_key_click=self.paint_key)
         keyboard_grid.pack(padx=10, pady=10, anchor="nw")
-        self.notebook.add(keyboard_tab_frame, text="Keyboard")
+        self.notebook.add(self.keyboard_tab_frame, text="Keyboard")
 
-        mouse_tab_frame = ttk.Frame(self.notebook)
-        mouse_zones = MouseZoneFrame(mouse_tab_frame, on_zone_click=self.paint_key)
+        # The Mouse tab is itself split into RGB and Macros sub-tabs. These
+        # aren't just a UI grouping -- they're driven by two genuinely
+        # separate subsystems: RGB goes through this app's own OpenRGB SDK
+        # connection, while Macros are read by mouse_macros_daemon.py's
+        # independent process, over its own dynamically-discovered hidraw
+        # interface (see that file's find_hidraw_device()). Splitting them
+        # here mirrors that split rather than presenting one flat tab that
+        # implies a single code path.
+        self.mouse_tab_frame = ttk.Frame(self.notebook)
+        self.notebook.add(self.mouse_tab_frame, text="Mouse")
+
+        self.mouse_notebook = ttk.Notebook(self.mouse_tab_frame)
+        self.mouse_notebook.pack(fill="both", expand=True)
+
+        self.mouse_rgb_frame = ttk.Frame(self.mouse_notebook)
+        mouse_zones = MouseZoneFrame(self.mouse_rgb_frame, on_zone_click=self.paint_key)
         mouse_zones.pack(padx=10, pady=10, anchor="nw")
-        self.notebook.add(mouse_tab_frame, text="Mouse")
+        self.mouse_notebook.add(self.mouse_rgb_frame, text="RGB")
 
-        macros_tab_frame = ttk.Frame(self.notebook)
+        self.mouse_macros_frame = ttk.Frame(self.mouse_notebook)
         self.macro_store = MacroStore()
-        self.macro_frame = MacroConfigFrame(macros_tab_frame, on_change=self._on_macros_changed)
+        self.macro_frame = MacroConfigFrame(self.mouse_macros_frame, on_change=self._on_macros_changed)
         self.macro_frame.pack(padx=10, pady=10, anchor="nw")
         self.macro_frame.load_config(self.macro_store.load())
-        self.notebook.add(macros_tab_frame, text="Mouse Macros")
+        self.mouse_notebook.add(self.mouse_macros_frame, text="Macros")
 
         self.tabs = {
             "keyboard": DeviceTab(
@@ -927,12 +938,19 @@ class App(tk.Tk):
             tab.load_persisted()
         self.active_kind = "keyboard"
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self.mouse_notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     # ---- active-tab routing --------------------------------------------
 
     def _on_tab_changed(self, _event=None):
-        index = self.notebook.index(self.notebook.select())
-        self.active_kind = NOTEBOOK_TAB_KINDS[index]
+        # Identity comparison against the frames built above, rather than
+        # indexing into a hardcoded kind-order list, so this stays correct
+        # regardless of tab order and works for the nested Mouse notebook.
+        if self.nametowidget(self.notebook.select()) is self.mouse_tab_frame:
+            selected_mouse_subtab = self.nametowidget(self.mouse_notebook.select())
+            self.active_kind = "mouse" if selected_mouse_subtab is self.mouse_rgb_frame else "macros"
+        else:
+            self.active_kind = "keyboard"
         self._rebuild_profiles_menu()
         self._refresh_mode_label()
         self._refresh_status_for_active_tab()

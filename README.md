@@ -246,7 +246,7 @@ discovered. Instead:
   run commands as you — a system account like `corsairmanager` couldn't do
   this even if it were the right place for it.
 
-Configured via the **Mouse Macros** tab in `corsair_settings.py`: a dropdown
+Configured via the **Macros** sub-tab (under Mouse) in `corsair_settings.py`: a dropdown
 per button (None / Keystroke / Command). Keystroke mode has a **Record**
 button — every key pressed while the recorder is open is captured, with
 keys held down together forming one "chord" step and releasing back to
@@ -303,8 +303,12 @@ protocol, not just this one.
 A dark-themed Tkinter control panel with a tab per device — a **Keyboard**
 tab styled to roughly match the keyboard's real physical key layout and
 proportions (correct widths for Space, Enter, Shift, Backspace, Tab, Caps
-Lock, etc.), a **Mouse** tab listing its zones, and a **Mouse Macros** tab
-(see "Numberpad macro daemon" above) — that:
+Lock, etc.), and a **Mouse** tab, itself split into an **RGB** sub-tab
+(listing its zones) and a **Macros** sub-tab (see "Numberpad macro daemon"
+above). That split mirrors how the two actually work under the hood, not
+just a UI grouping: RGB goes through this app's own connection to the
+OpenRGB SDK server, while Macros are read entirely independently by
+`mouse_macros_daemon.py`'s own process over its own hidraw interface — that:
 
 - Connects to the SDK server and renders one button per LED/zone, for
   whichever of the keyboard and mouse are currently detected.
