@@ -10,3 +10,6 @@ for the mouse numberpad*
 - This repo is to be made to compile everything from source, include all patches of outside repos in this file
 - Record all system changes that I have run with explanation in the file system_changes.txt with an explanation of why it was done
 - When instructed (think like "Save sesison notes to memory.md", save all relevant information wanted to a file called MEMORY.md that is pertinent to what is needed if there is a new session.
+
+## Interaction guide
+- Whenever requesting I run terminal commands, copy them to clipboard

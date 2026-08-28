@@ -1,2 +1,20 @@
+# RGB-control interface (interface 1) of each Corsair device -> readable/writable
+# by the corsairmanager service account ONLY. Never the keystroke-capable
+# interfaces (keyboard interface 0, mouse interfaces 0/2/3). See README
+# "Security isolation".
 SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="1b1c", ENV{ID_MODEL_ID}=="1bc6", ATTRS{bInterfaceNumber}=="01", GROUP="corsairmanager", MODE="0660"
 SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="1b1c", ENV{ID_MODEL_ID}=="1be3", ATTRS{bInterfaceNumber}=="01", GROUP="corsairmanager", MODE="0660"
+
+# OpenRGB performs its one-time "switch to software control" handoff only at
+# device-detection time (== openrgb-corsairmanager start), and this build has no
+# working USB hotplug. The K70 OM firmware in particular does not reliably latch
+# that handoff when the service starts at cold boot, and a replug leaves the
+# server holding a dead handle to the old /dev/hidrawN. So: whenever either
+# device's RGB interface appears -- boot coldplug or a live replug -- (re)start
+# the service to force a fresh detection + handoff.
+#   --no-block : never make udev wait on systemd
+#   restart    : also covers the "service not up yet" cold-boot case (a plain
+#                start job is merged with the one multi-user.target queues)
+#   interface 01 match : one trigger per device, not one per HID interface
+ACTION=="add", SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="1b1c", ENV{ID_MODEL_ID}=="1bc6", ATTRS{bInterfaceNumber}=="01", RUN+="/usr/bin/systemctl --no-block restart openrgb-corsairmanager.service"
+ACTION=="add", SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="1b1c", ENV{ID_MODEL_ID}=="1be3", ATTRS{bInterfaceNumber}=="01", RUN+="/usr/bin/systemctl --no-block restart openrgb-corsairmanager.service"

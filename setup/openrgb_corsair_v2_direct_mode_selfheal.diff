@@ -1,0 +1,42 @@
+diff --git a/Controllers/CorsairPeripheralV2Controller/RGBController_CorsairV2Hardware.cpp b/Controllers/CorsairPeripheralV2Controller/RGBController_CorsairV2Hardware.cpp
+index 4dc34f1..83b3a1e 100644
+--- a/Controllers/CorsairPeripheralV2Controller/RGBController_CorsairV2Hardware.cpp
++++ b/Controllers/CorsairPeripheralV2Controller/RGBController_CorsairV2Hardware.cpp
+@@ -217,6 +217,10 @@ void RGBController_CorsairV2HW::DeviceUpdateLEDs()
+ {
+     last_update_time = std::chrono::steady_clock::now();
+ 
++    RGBColor c0 = (buffer_map.empty() || buffer_map[0] == nullptr) ? 0 : *buffer_map[0];
++    LOG_DEBUG("[%s] DIAG DeviceUpdateLEDs buffer_map=%zu first=0x%06X", name.c_str(),
++              buffer_map.size(), (unsigned int)c0);
++
+     controller->SetLedsDirect(buffer_map);
+ }
+ 
+@@ -232,7 +236,25 @@ void RGBController_CorsairV2HW::DeviceUpdateSingleLED(int /*led*/)
+ 
+ void RGBController_CorsairV2HW::DeviceUpdateMode()
+ {
+-
++    /*-----------------------------------------------------------------*\
++    | Upstream leaves this empty: the software-mode handoff             |
++    |   (SetRenderMode(SW) + LightingControl) is sent only once, in     |
++    |   the CorsairPeripheralV2HWController constructor at detection    |
++    |   time, and never re-asserted. The K70 RGB PRO OM firmware does   |
++    |   not reliably latch that one-shot handoff when the service       |
++    |   starts at cold boot, and it drifts back toward its onboard      |
++    |   effect when left idle. Re-issue the handoff whenever a client   |
++    |   (re)selects Direct -- so a stale keyboard recovers on the next  |
++    |   connect / profile apply without needing a service restart.      |
++    |   Guarded to Direct (modes[0]); Static is a hardware mode.        |
++    \*-----------------------------------------------------------------*/
++    LOG_DEBUG("[%s] DIAG DeviceUpdateMode called, active_mode=%d", name.c_str(), active_mode);
++    if(active_mode == 0)
++    {
++        controller->SetRenderMode(CORSAIR_V2_MODE_SW);
++        controller->LightingControl(0x5F);
++        DeviceUpdateLEDs();
++    }
+ }
+ 
+ void RGBController_CorsairV2HW::KeepaliveThread()

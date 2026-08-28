@@ -637,7 +637,15 @@ class MacroConfigFrame(tk.Frame):
         super().__init__(master, bg=SEPARATOR_BG)
         self.on_change = on_change
         self._rows = {}
+        # Building rows below programmatically sets each row's widgets to
+        # their default (empty) state, which would otherwise fire
+        # _notify_change -> on_change and save an empty config to disk
+        # before the caller has a chance to load_config() the real saved
+        # data. Suppress notifications until construction (or a later
+        # load_config call) is actually done.
+        self._suppress_notify = True
         self._build_rows()
+        self._suppress_notify = False
 
     def _build_rows(self):
         for num in range(1, MACRO_BUTTON_COUNT + 1):
@@ -703,7 +711,7 @@ class MacroConfigFrame(tk.Frame):
             self._notify_change()
 
     def _notify_change(self):
-        if self.on_change:
+        if self.on_change and not self._suppress_notify:
             self.on_change(self.export_config())
 
     def export_config(self):
@@ -717,6 +725,7 @@ class MacroConfigFrame(tk.Frame):
         return config
 
     def load_config(self, config):
+        self._suppress_notify = True
         for num, state in self._rows.items():
             entry = config.get(str(num))
             state["sequence"] = []
@@ -732,6 +741,7 @@ class MacroConfigFrame(tk.Frame):
             else:
                 state["type_var"].set(MACRO_TYPE_NONE)
             self._rebuild_editor(num)
+        self._suppress_notify = False
 
 
 class DeviceTab:

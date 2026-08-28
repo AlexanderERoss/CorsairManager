@@ -6,8 +6,17 @@ events at all -- it's a proprietary Corsair channel on the mouse's vendor
 HID interface (interface 2), reverse-engineered by capturing raw reports
 while pressing each button in turn (see system_changes.txt for the
 investigation). Nothing based on /dev/input/eventN (evtest,
-input-remapper, etc.) can see these presses, so this daemon reads
-/dev/hidraw2 directly and decodes the bitmask itself.
+input-remapper, etc.) can see these presses, so this daemon reads that
+raw hidraw interface directly and decodes the bitmask itself.
+
+Which /dev/hidrawN node that is is NOT stable -- the kernel assigns
+hidraw numbers in USB detection order, which depends on physical port /
+topology, not device identity, so it can (and does, confirmed
+2026-08-28) shift after any replug, port swap, or reboot, landing on a
+completely different interface of the same device or even a different
+device entirely. So this looks the right device up dynamically at every
+startup via sysfs (vendor/product ID + USB interface number) instead of
+trusting a fixed path.
 
 Deliberately a separate, desktop-user-scoped systemd --user service (see
 setup/corsairmousemacros.service), not part of corsairmanager: it needs
@@ -22,10 +31,36 @@ import sys
 import time
 from pathlib import Path
 
-HIDRAW_DEVICE = "/dev/hidraw2"  # mouse interface 2; see setup/63-corsair-mousemacros.rules
+MOUSE_VENDOR_ID = "1b1c"  # Corsair
+MOUSE_PRODUCT_ID = "1be3"  # Scimitar RGB Elite
+NUMBERPAD_INTERFACE = "02"  # bInterfaceNumber; see setup/63-corsair-mousemacros.rules
 REPORT_SIZE = 64
 MACROS_FILE = Path.home() / ".config" / "corsairsettings" / "mouse_macros.json"
 REOPEN_DELAY_SECONDS = 5
+
+
+def find_hidraw_device():
+    """Locate the mouse's numberpad hidraw node by vendor/product ID and
+    USB interface number, not by a fixed /dev/hidrawN path (see module
+    docstring -- that path isn't stable across replugs/reboots).
+    Returns a Path, or None if the device isn't currently present.
+    """
+    for hidraw_dir in sorted(Path("/sys/class/hidraw").glob("hidraw*")):
+        try:
+            hid_device_dir = (hidraw_dir / "device").resolve()
+            iface_dir = hid_device_dir.parent
+            usb_device_dir = iface_dir.parent
+
+            iface_num = (iface_dir / "bInterfaceNumber").read_text().strip()
+            vendor_id = (usb_device_dir / "idVendor").read_text().strip()
+            product_id = (usb_device_dir / "idProduct").read_text().strip()
+        except (FileNotFoundError, NotADirectoryError, OSError):
+            continue
+
+        if (vendor_id, product_id, iface_num) == (MOUSE_VENDOR_ID, MOUSE_PRODUCT_ID, NUMBERPAD_INTERFACE):
+            return Path("/dev") / hidraw_dir.name
+
+    return None
 
 # (byte_index, bit_mask) for each of the 12 numberpad buttons. Report layout
 # confirmed by capture: byte0=0x00, byte1=0x02 (fixed header), then a
@@ -78,9 +113,16 @@ def fire(button, macros):
 
 
 def run():
+    hidraw_device = find_hidraw_device()
+    if hidraw_device is None:
+        raise FileNotFoundError(
+            f"no hidraw device found for {MOUSE_VENDOR_ID}:{MOUSE_PRODUCT_ID} "
+            f"interface {NUMBERPAD_INTERFACE} (mouse unplugged or not yet enumerated?)"
+        )
+
     previous_pressed = set()
-    with open(HIDRAW_DEVICE, "rb") as dev:
-        print(f"Listening on {HIDRAW_DEVICE}", file=sys.stderr, flush=True)
+    with open(hidraw_device, "rb") as dev:
+        print(f"Listening on {hidraw_device}", file=sys.stderr, flush=True)
         while True:
             report = dev.read(REPORT_SIZE)
             if not report:
@@ -100,7 +142,7 @@ def main():
             run()
         except (FileNotFoundError, OSError) as e:
             print(
-                f"{HIDRAW_DEVICE} unavailable ({e}); retrying in {REOPEN_DELAY_SECONDS}s",
+                f"numberpad hidraw device unavailable ({e}); retrying in {REOPEN_DELAY_SECONDS}s",
                 file=sys.stderr, flush=True,
             )
         time.sleep(REOPEN_DELAY_SECONDS)

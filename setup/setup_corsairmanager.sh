@@ -12,6 +12,9 @@ sudo install -o root -g root -m 755 "$DIR/openrgb-corsairmanager" /usr/local/bin
 sudo install -o root -g root -m 644 "$DIR/62-corsair-corsairmanager.rules" /etc/udev/rules.d/62-corsair-corsairmanager.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=usb --subsystem-match=hidraw
+# also fire the ACTION=="add" restart rules against the already-connected
+# Corsair devices (plain `trigger` uses action "change", which they don't match)
+sudo udevadm trigger --action=add --subsystem-match=hidraw --property-match=ID_VENDOR_ID=1b1c
 sudo install -o root -g root -m 644 "$DIR/openrgb-corsairmanager.service" /etc/systemd/system/openrgb-corsairmanager.service
 sudo systemctl daemon-reload
 sudo systemctl enable openrgb-corsairmanager.service
