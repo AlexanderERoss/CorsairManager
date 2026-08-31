@@ -15,9 +15,30 @@ for the mouse numberpad*
 - Whenever requesting I run terminal commands, copy them to clipboard
 
 ## Outstanding items
-- [x] Change colour of bash command edit to match style
-- [x] Make colour menu persistent even between tabs to ensure color stays the same between tabs
-- [x] Make Macro tab still say it's connected to the mouse (because it is, and changes should only go to that mouse)
-- [x] Make macro profile saveable in the same way RGB settings are
-- [x] Add a colour selector, click the button (next to pick color tab), then click a key to take that colour
-- [ ] Investigate if ubuntu pop-up for remote connection appears every time I want to use a macro
+- [x] Reboot keyboard RGB not working — fixed and confirmed multiple times
+  2026-08-31, final architecture: `openrgb-corsairmanager-boot-cycle.timer`
+  fires 5s after boot and runs `setup/corsair-boot-restart-cycle.sh`,
+  which restarts `openrgb-corsairmanager` 3 times (spaced by Settings >
+  Service Refresh Rate on Initialization in corsair_settings.py, since one
+  restart alone wasn't reliably enough) then does one color re-push via
+  `corsair_reassert.py`. Several earlier approaches were tried and
+  discarded along the way (a udev-triggered delayed restart that turned
+  out to silently never fire at cold boot; a continuous 5s reassert loop
+  that wedged the server) — see MEMORY.md's "Keyboard RGB reliability"
+  section and system_changes.txt's 2026-08-31 entries for the full history
+  before repeating any of them.
+- [x] Macros not working on startup, need to run daemon python file —
+  confirmed working automatically, `corsairmousemacros.service` running
+  with no manual launch needed.
+- [x] (found 2026-08-31, not originally listed) Suspend/resume silently
+  drops the RGB handoff too — keyboard/mouse revert to onboard rainbow,
+  mouse numberpad reverts to typing numbers. An automatic watchdog was
+  built for this (background thread in corsairmousemacros.service,
+  monotonic/wall-clock gap detection) but its automated detection was
+  never actually confirmed to catch a real suspend/resume end to end
+  (only unit-tested with simulated timestamps) — the user suspected it
+  never really worked, and removed it 2026-08-31 along with the rest of
+  that mechanism in favor of keeping only the boot-time fix. **Deliberate
+  accepted trade-off, not a bug**: this now needs a manual fix again
+  (relaunch corsair_settings.py) after a suspend/resume. Don't rebuild
+  this without being asked.

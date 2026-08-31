@@ -12,54 +12,50 @@ reverse-engineered daemon (see "Numberpad macro daemon" below).
 ## Installation
 
 From-source install — this repo ships no vendored OpenRGB source tree and no
-prebuilt binary; it clones upstream OpenRGB fresh at the pinned commit and
-applies this project's four local patches on top.
+prebuilt binary. The patches live as ordinary commits on top of upstream, on
+a personal fork (`AlexanderERoss/OpenRGB`), rather than as `.diff` files in
+this repo — clone that fork instead of upstream and the patches are already
+applied.
 
 ```bash
 # 1. System prerequisites (build toolchain + runtime)
 sudo apt update
 sudo apt install -y build-essential qt6-base-dev qt6-base-dev-tools qt6-svg-dev \
     qt6-tools-dev libusb-1.0-0-dev libhidapi-dev pkg-config qmake6 libmbedtls-dev \
-    python3-tk git xdotool
+    python3-tk git ydotool
 
 # 2. Clone this project
 git clone <your-repo-url> CorsairSettings
 cd CorsairSettings
 
-# 3. Clone upstream OpenRGB at the exact pinned commit (see setup/openrgb-source/PROVENANCE.md)
-git clone https://gitlab.com/CalcProgrammer1/OpenRGB.git setup/openrgb-source
+# 3. Clone the patched OpenRGB fork (patches are already applied as commits
+#    -- see "The patched OpenRGB build" below for exactly which ones)
+git clone git@github.com:AlexanderERoss/OpenRGB.git setup/openrgb-source
+
+# 4. Build
 cd setup/openrgb-source
-git checkout 49e16871414b2fbe2d169f90c74b01d59ef4165f
-
-# 4. Apply this project's four local patches, in order
-git apply ../openrgb_k70_om_patch.diff
-git apply ../openrgb_headless_pluginlist_crash_fix.diff
-git apply ../openrgb_scimitar_elite_patch.diff
-git apply ../openrgb_corsair_v2_direct_mode_selfheal.diff
-
-# 5. Build
 qmake6 OpenRGB.pro
 make -j"$(nproc)"
 
-# 6. Put the built binary where the installer script expects to find it
+# 5. Put the built binary where the installer script expects to find it
 cp openrgb ../openrgb-corsairmanager
 cd ../..
 
-# 7. Install the service, udev rule, and isolated system account
+# 6. Install the service, udev rule, and isolated system account
 setup/setup_corsairmanager.sh
 
-# 8. Replug the keyboard and/or mouse so the new udev rules actually apply
+# 7. Replug the keyboard and/or mouse so the new udev rules actually apply
 #    (skip whichever wasn't plugged in yet)
 
-# 9. Python side
+# 8. Python side
 python3 -m venv .venv
 .venv/bin/pip install openrgb-python
 
-# 10. Install the numberpad macro daemon (udev rule + systemd --user service)
-#     -- optional, only needed if you want the macro buttons remapped
+# 9. Install the numberpad macro daemon (udev rule + systemd --user service)
+#    -- optional, only needed if you want the macro buttons remapped
 setup/setup_mousemacros.sh
 
-# 11. Run it
+# 10. Run it
 .venv/bin/python3 corsair_settings.py
 ```
 
@@ -120,36 +116,54 @@ Your regular user account (and `corsair_settings.py`, which runs as you)
 never touches `/dev/hidraw*` — it only ever speaks the OpenRGB SDK protocol
 over that loopback TCP socket.
 
-### Auto-restart on device appearance
+### Boot-time restart cycle
 
 OpenRGB sends the keyboard/mouse their one-time "switch to software control"
 handoff **only at device-detection time**, i.e. when `openrgb-corsairmanager`
 starts — and this build has no working USB hotplug. In practice the K70 OM
-firmware does not reliably latch that handoff when the service starts at cold
-boot (the mouse tolerates the same timing; the keyboard does not — its control
-endpoint is slower, it uses the more fragile multi-packet write path, and it
-actively reverts to its onboard effect). A replug is worse still: the server
-keeps a dead handle to the old `/dev/hidrawN`.
+firmware does not reliably latch that handoff on the first attempt at cold
+boot (the mouse tolerates it fine; the keyboard does not — its control
+endpoint is slower and uses a more fragile multi-packet write path). A bare
+service restart doesn't push colors either — only an actual SDK client
+connecting and calling `set_colors` does that.
 
-So `62-corsair-corsairmanager.rules` also carries two `ACTION=="add"` rules —
-one per device, matched on interface 1 — that run
-`systemctl --no-block restart openrgb-corsairmanager.service` whenever that
-interface appears. This forces a fresh detection (and handoff) on every boot
-**and** every replug, with no manual `systemctl restart` and no unplugging. The
-mouse doesn't need it but is handled identically, for uniformity. The rules
-call `systemctl` by absolute path, don't block udev, and use `restart` (not
-`try-restart`) so the cold-boot "service not up yet" case is covered too.
+An earlier version of this fix used a udev `ACTION=="add"` rule to trigger a
+single delayed restart. Confirmed 2026-08-31 that this doesn't actually work:
+it fires during udev's very early boot coldplug replay, before the system
+D-Bus (which the restart mechanism needed) is reliably up, so it silently
+never fired on a real cold boot. Replaced with
+**`openrgb-corsairmanager-boot-cycle.timer`**, a plain systemd timer (needs no
+D-Bus round-trip, since it's one systemd unit triggering another within the
+same systemd instance) that fires 5 seconds after boot and runs
+`setup/corsair-boot-restart-cycle.sh`: restarts `openrgb-corsairmanager` **3
+times**, spaced by the user-configurable **Service Refresh Rate on
+Initialization** (Settings menu in `corsair_settings.py`, default 8s — a
+single restart wasn't reliably enough), then does exactly **one** color
+re-push after the last restart (not one per restart — the keyboard was
+observed coming up correctly either side of restarts that had no push
+attached, so openrgb-corsairmanager and/or the K70 itself appears to already
+retain the last-known color across a restart on its own).
+
+This is the only automatic RGB-recovery mechanism in the project — it runs
+once, at boot, and nothing restarts anything mid-session. A suspend/resume
+RGB drop, or the server otherwise getting into a bad state mid-session, is
+not auto-recovered; relaunch `corsair_settings.py` to fix it by hand. (An
+automatic suspend/resume watchdog was built and then removed 2026-08-31 —
+see `system_changes.txt` for the history of what was tried.)
 
 ### The patched OpenRGB build
 
-Built from a full copy of upstream OpenRGB at a pinned commit (cloned into
-`setup/openrgb-source/` per the Installation steps above; see
-`setup/openrgb-source/PROVENANCE.md` once cloned) with four local patches on
-top: `setup/openrgb_k70_om_patch.diff` (K70 OM device support),
-`setup/openrgb_headless_pluginlist_crash_fix.diff` (unrelated crash fix, see
-below), `setup/openrgb_scimitar_elite_patch.diff` (Scimitar RGB Elite mouse
-support, see below), and `setup/openrgb_corsair_v2_direct_mode_selfheal.diff`
-(software-control handoff recovery, see below).
+Built from [`AlexanderERoss/OpenRGB`](https://github.com/AlexanderERoss/OpenRGB),
+a personal fork of upstream OpenRGB, cloned into `setup/openrgb-source/` per
+the Installation steps above. Base is upstream commit `49e16871` ("Adjust
+button position in MSI"), with four commits of this project's own on top —
+patches live as ordinary git history on that fork rather than as `.diff`
+files in this repo:
+
+1. `6a914273` — K70 OM device support
+2. `2cf88140` — headless SDK-server crash fix (unrelated to K70 OM, see below)
+3. `8ecd0f64` — Scimitar RGB Elite mouse support (see below)
+4. `cce49c8f` — software-control handoff recovery (see below)
 
 1. **Device registration** — adds PID `0x1BC6` to the Corsair V2 device table
    with the same HID detector, zone layout, and keymap as the K70 RGB PRO,
@@ -169,8 +183,9 @@ support, see below), and `setup/openrgb_corsair_v2_direct_mode_selfheal.diff`
 The build output lands at `setup/openrgb-corsairmanager` (what
 `setup_corsairmanager.sh` installs). Neither that binary nor the
 `setup/openrgb-source/` tree it's built from is committed to this repo
-(both are gitignored) — the patch files above are the source of truth, and
-the Installation steps rebuild the binary fresh from them.
+(both are gitignored) — the fork's commit history above is the source of
+truth, and the Installation steps rebuild the binary fresh from a clone
+of it.
 
 ### Scimitar RGB Elite mouse support
 
@@ -230,8 +245,16 @@ discovered. Instead:
   across replugs/reboots, confirmed in practice), reads it directly,
   decodes the bitmask, edge-detects button-down transitions, and fires
   whatever's configured for that button — a keystroke sequence via
-  `xdotool key`, or a shell command via `bash -c` — reading
+  `ydotool key`, or a shell command via `bash -c` — reading
   `~/.config/corsairsettings/mouse_macros.json` fresh on every press.
+  Keystroke injection goes through `ydotool` (writes directly to
+  `/dev/uinput`, the same path a real hardware keyboard uses) rather than
+  `xdotool` (X11 XTest): on GNOME/Wayland, XTest fake input from a
+  non-interactive process like this one gets routed through Mutter's
+  RemoteDesktop portal, popping up a "Remote Desktop / Allow Remote
+  Interaction / Share" consent dialog on every single press — a fresh,
+  never-reused portal session each time, so it never stayed granted. See
+  `system_changes.txt` for the full diagnosis.
 - **`setup/63-corsair-mousemacros.rules`** grants read access to that same
   interface via `TAG+="uaccess"` (the same systemd-logind seat-ACL
   mechanism already granting the desktop user access to other local
@@ -239,12 +262,15 @@ discovered. Instead:
   number — scoped to your desktop user, **not** `corsairmanager`. This is a
   new, distinct capability (reading raw button state and executing commands
   from it) that must not be added to the isolated RGB-only account — see
-  "Security isolation" above.
+  "Security isolation" above. `ydotool` needs its own grant too — desktop-
+  user membership in the `input` group (for `/dev/uinput`) and its
+  `ydotoold` background service, both set up by `setup/setup_mousemacros.sh`
+  (ships as part of the `ydotool` package itself, not this project).
 - **`setup/corsairmousemacros.service`**, installed as a `systemd --user`
   unit by `setup/setup_mousemacros.sh`, runs the daemon as your desktop
-  user because it needs your session (`DISPLAY`) to inject keystrokes and
-  run commands as you — a system account like `corsairmanager` couldn't do
-  this even if it were the right place for it.
+  user because it needs your session (`DISPLAY`, for command macros that
+  open GUI apps) and uinput access to act as you — a system account like
+  `corsairmanager` couldn't do this even if it were the right place for it.
 
 Configured via the **Macros** sub-tab (under Mouse) in `corsair_settings.py`: a dropdown
 per button (None / Keystroke / Command). Keystroke mode has a **Record**
@@ -252,9 +278,11 @@ button — every key pressed while the recorder is open is captured, with
 keys held down together forming one "chord" step and releasing back to
 nothing starting the next step, so a single combo (e.g. Ctrl+C) and a
 multi-step sequence (e.g. typing "hi") are recorded the same way. Command
-mode is a plain text field. Saved to `~/.config/corsairsettings/mouse_macros.json`
-on every change, same as RGB colors — this is a single current
-configuration, not a named multi-profile system like the RGB Profiles menu.
+mode has an **Edit** button opening a small dialog, rather than a directly-
+editable field. Saved to `~/.config/corsairsettings/mouse_macros.json` on
+every change, same as RGB colors, plus named profiles via the same
+**Profiles** menu the RGB tabs use — Save/Load/Delete a whole button
+mapping, persisted separately to `~/.config/corsairsettings/mouse_macro_profiles.json`.
 
 ### Software-control handoff recovery
 
@@ -267,14 +295,14 @@ client selects a mode — is otherwise empty. The K70 OM's firmware doesn't
 always reliably latch that one-shot handoff at cold boot, and this build
 has no working USB hotplug to trigger a fresh detection if it drifts back
 toward its onboard effect while idle — previously the only recovery was a
-full service restart (see "Auto-restart on device appearance" above).
+full service restart (see "Boot-time restart cycle" above).
 
-`setup/openrgb_corsair_v2_direct_mode_selfheal.diff` re-issues the handoff
-directly from `DeviceUpdateMode()` whenever a client (re)selects Direct
-mode, so a keyboard that's drifted recovers on the next connect or profile
-apply without needing a restart. Generic to the whole Corsair V2 hardware
-family (not K70-specific in code) and guarded to Direct mode only —
-hardware "Static" mode remains the upstream no-op described below.
+Fork commit `cce49c8f` re-issues the handoff directly from
+`DeviceUpdateMode()` whenever a client (re)selects Direct mode, so a
+keyboard that's drifted recovers on the next connect or profile apply
+without needing a restart. Generic to the whole Corsair V2 hardware family
+(not K70-specific in code) and guarded to Direct mode only — hardware
+"Static" mode remains the upstream no-op described below.
 
 ### Headless server plugin-list crash fix
 
@@ -285,10 +313,9 @@ OpenRGB build crashes on almost every SDK client connection.
 stays `nullptr` in a headless server; `openrgb-python` (used by
 `corsair_settings.py`) requests the plugin list as part of its connection
 handshake, so this server segfaulted on essentially every connection. Fixed
-in `setup/openrgb_headless_pluginlist_crash_fix.diff` by guarding the
-plugin count lookup, matching the existing null-check on the neighboring
-`PLUGIN_SPECIFIC` handler. See `system_changes.txt` (2026-08-27 entry) for
-the full root-cause writeup.
+in fork commit `2cf88140` by guarding the plugin count lookup, matching the
+existing null-check on the neighboring `PLUGIN_SPECIFIC` handler. See
+`system_changes.txt` (2026-08-27 entry) for the full root-cause writeup.
 
 **Known upstream limitation (not fixed here):** OpenRGB's hardware "Static"
 mode for this entire Corsair V2 keyboard family is a no-op — selecting it
@@ -343,7 +370,8 @@ process over its own hidraw interface. The app:
 | `~/.config/corsairsettings/profiles.json` | Named, user-saved keyboard layouts, managed via the Profiles menu. |
 | `~/.config/corsairsettings/mouse_colors.json` | The live/current per-zone mouse layout, auto-saved on every change. |
 | `~/.config/corsairsettings/mouse_profiles.json` | Named, user-saved mouse layouts, managed via the Profiles menu. |
-| `~/.config/corsairsettings/mouse_macros.json` | The numberpad's button -> action mapping, auto-saved on every change and read by `mouse_macros_daemon.py`. |
+| `~/.config/corsairsettings/mouse_macros.json` | The numberpad's live/current button -> action mapping, auto-saved on every change and read by `mouse_macros_daemon.py`. |
+| `~/.config/corsairsettings/mouse_macro_profiles.json` | Named, user-saved button -> action mappings, managed via the Profiles menu. |
 
 Keyboard and mouse state is kept in separate files/dicts rather than a
 shared namespace, since both devices happen to use some of the same LED
@@ -354,17 +382,20 @@ names (e.g. `"Logo"` exists on both) and a flat shared dict would collide.
 ```
 corsair_settings.py                    Tkinter control panel (this is the app you run)
 mouse_macros_daemon.py                 Reads raw numberpad button state, fires configured macros
+corsair_reassert.py                    Shared reassert_handoff() helper -- imported by
+                                        setup/corsair-boot-restart-cycle.sh, not run as a service itself
 setup/
-  setup_corsairmanager.sh              Idempotent installer for the RGB service/user/udev rule
-  openrgb-corsairmanager               Built binary (gitignored; produced by Installation step 6)
+  setup_corsairmanager.sh              Idempotent installer for the RGB service/user/udev rule/boot-cycle timer
+  openrgb-corsairmanager               Built binary (gitignored; produced by Installation step 5)
   openrgb-corsairmanager.service       systemd unit (hardened, isolated account)
-  62-corsair-corsairmanager.rules      udev rules (interface-1-only access + auto-restart service on device plug-in)
-  openrgb_k70_om_patch.diff            K70 OM device-support patch against upstream OpenRGB
-  openrgb_headless_pluginlist_crash_fix.diff  Headless SDK-server crash fix (unrelated to K70 OM)
-  openrgb_scimitar_elite_patch.diff    Scimitar RGB Elite mouse device-support patch
-  openrgb_corsair_v2_direct_mode_selfheal.diff  Software-control handoff recovery patch (see above)
-  openrgb-source/                      Upstream OpenRGB source (gitignored; cloned by Installation step 3)
-    PROVENANCE.md                      Exact upstream commit + patch history (present once cloned)
+  openrgb-corsairmanager-boot-cycle.service/.timer
+                                        Restarts openrgb-corsairmanager 3x + one color re-push, 5s after boot
+                                        (see "Boot-time restart cycle" above) -- runs corsair-boot-restart-cycle.sh
+  corsair-boot-restart-cycle.sh        The actual 3x-restart-then-push script (root context)
+  62-corsair-corsairmanager.rules      udev rules (interface-1-only access grant)
+  openrgb-source/                      Patched OpenRGB fork source (gitignored; cloned by Installation step 3
+                                        from github.com/AlexanderERoss/OpenRGB -- see "The patched OpenRGB
+                                        build" above for which commits are this project's patches)
   setup_mousemacros.sh                 Idempotent installer for the macro daemon service/udev rule
   corsairmousemacros.service           systemd --user unit template (desktop-user-scoped, not corsairmanager)
   63-corsair-mousemacros.rules         udev rule (uaccess grant, by vendor/product/interface match, to

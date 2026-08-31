@@ -1,0 +1,9 @@
+[Unit]
+Description=Trigger the 3x boot restart cycle shortly after boot
+
+[Timer]
+OnBootSec=5s
+Unit=openrgb-corsairmanager-boot-cycle.service
+
+[Install]
+WantedBy=timers.target

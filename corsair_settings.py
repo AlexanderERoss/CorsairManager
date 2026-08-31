@@ -29,6 +29,15 @@ MOUSE_CONFIG_FILE = CONFIG_DIR / "mouse_colors.json"
 MOUSE_PROFILES_FILE = CONFIG_DIR / "mouse_profiles.json"
 MOUSE_MACROS_FILE = CONFIG_DIR / "mouse_macros.json"
 MOUSE_MACRO_PROFILES_FILE = CONFIG_DIR / "mouse_macro_profiles.json"
+SETTINGS_FILE = CONFIG_DIR / "settings.json"
+
+# Read by setup/corsair-boot-restart-cycle.sh (root, via
+# openrgb-corsairmanager-boot-cycle.timer at boot, no GUI involved) --
+# see that script for why this exists: a single restart isn't reliably
+# enough to get the K70 actually lit, so the script restarts
+# openrgb-corsairmanager 3 times, spaced by this many seconds apart,
+# before doing one final color re-push.
+DEFAULT_SERVICE_REFRESH_RATE_SECONDS = 8
 
 # The Scimitar's 12-button numberpad grid doesn't surface as standard input
 # events at all (see setup/corsairmousemacros.service) -- it only exists as
@@ -205,21 +214,35 @@ class OpenRGBConnection:
             return None
 
 
-class ColorStore:
-    def __init__(self, path=CONFIG_FILE):
-        self.path = path
+class JsonStore:
+    """Atomic-write JSON file store -- the shared load/save shape behind
+    every config file this app owns.
+
+    Subclasses set DEFAULT_PATH, and override empty() (and normalize(), if
+    the file needs more than "must be a dict") for their own schema.
+    DEFAULT_PATH is read via self at call time rather than bound as a
+    default argument at def time, so overriding it on the class actually
+    redirects a bare `SubClass()` -- see MEMORY.md for the real bug the
+    old `def __init__(self, path=MODULE_CONSTANT)` shape caused.
+    """
+
+    DEFAULT_PATH = None
+
+    def __init__(self, path=None):
+        self.path = path or self.DEFAULT_PATH
+
+    def empty(self):
+        return {}
+
+    def normalize(self, data):
+        return data if isinstance(data, dict) else self.empty()
 
     def load(self):
         try:
             with open(self.path, "r") as f:
-                data = json.load(f)
-                if "leds" not in data:
-                    data["leds"] = {}
-                if "current_color" not in data:
-                    data["current_color"] = "#ffffff"
-                return data
+                return self.normalize(json.load(f))
         except (FileNotFoundError, json.JSONDecodeError):
-            return {"leds": {}, "current_color": "#ffffff"}
+            return self.empty()
 
     def save(self, data):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,65 +259,44 @@ class ColorStore:
             raise
 
 
-class ProfileStore:
-    def __init__(self, path=PROFILES_FILE):
-        self.path = path
+class ColorStore(JsonStore):
+    """One device's live LED layout plus its last-picked paint color."""
 
-    def load(self):
-        try:
-            with open(self.path, "r") as f:
-                data = json.load(f)
-                return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError):
-            return {}
+    DEFAULT_PATH = CONFIG_FILE
 
-    def save(self, profiles):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=self.path.parent, prefix=".tmp-")
-        try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(profiles, f, indent=2)
-            os.replace(tmp_path, self.path)
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+    def empty(self):
+        return {"leds": {}, "current_color": "#ffffff"}
+
+    def normalize(self, data):
+        if not isinstance(data, dict):
+            return self.empty()
+        return {**self.empty(), **data}
 
 
-class MacroStore:
-    """Persists the numberpad's button -> action mapping. Read independently
-    by mouse_macros_daemon.py at runtime -- this class only owns the GUI's
-    side of reading/writing the file, matching ColorStore/ProfileStore's
-    pattern. Keys are button numbers as strings ("1".."12"); an unconfigured
-    button is simply absent, not stored as a "none" entry.
+class ProfileStore(JsonStore):
+    """Named, user-saved layouts (RGB per device, or macro mappings)."""
+
+    DEFAULT_PATH = PROFILES_FILE
+
+
+class SettingsStore(JsonStore):
+    """Small flat key/value settings file -- currently just
+    service_refresh_rate_seconds, read independently (as root, no GUI
+    involved) by setup/corsair-boot-restart-cycle.sh at boot.
     """
 
-    def __init__(self, path=MOUSE_MACROS_FILE):
-        self.path = path
+    DEFAULT_PATH = SETTINGS_FILE
 
-    def load(self):
-        try:
-            with open(self.path, "r") as f:
-                data = json.load(f)
-                return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, json.JSONDecodeError):
-            return {}
 
-    def save(self, macros):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=self.path.parent, prefix=".tmp-")
-        try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(macros, f, indent=2)
-            os.replace(tmp_path, self.path)
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+class MacroStore(JsonStore):
+    """Persists the numberpad's button -> action mapping. Read independently
+    by mouse_macros_daemon.py at runtime -- this class only owns the GUI's
+    side of reading/writing the file. Keys are button numbers as strings
+    ("1".."12"); an unconfigured button is simply absent, not stored as a
+    "none" entry.
+    """
+
+    DEFAULT_PATH = MOUSE_MACROS_FILE
 
 
 def format_chord(keys):
@@ -441,7 +443,68 @@ NUMPAD_LAYOUT_TEMPLATE = [
 GAP = 3
 
 
-class KeyboardGridFrame(tk.Frame):
+class DeviceLedFrame(tk.Frame):
+    """Shared behavior for the per-device LED views. Everything App drives
+    these through -- build_placeholder, build_from_device, set_key_color,
+    set_all_colors, set_enabled -- is identical for both devices; only the
+    layout differs, so subclasses own just _clear() and build_from_device()
+    (plus whatever layout helpers they need) and inherit the rest.
+    """
+
+    PLACEHOLDER_WRAPLENGTH = None
+
+    def __init__(self, master, on_click):
+        super().__init__(master, bg=SEPARATOR_BG)
+        self.on_click = on_click
+        self.buttons_by_index = {}
+        self.enabled = True
+        self._placeholder_label = None
+
+    def _clear(self):
+        raise NotImplementedError
+
+    def build_from_device(self, device):
+        raise NotImplementedError
+
+    def build_placeholder(self, message):
+        self._clear()
+        extra = {"wraplength": self.PLACEHOLDER_WRAPLENGTH} if self.PLACEHOLDER_WRAPLENGTH else {}
+        label = tk.Label(self, text=message, justify="center", anchor="center",
+                          bg=SEPARATOR_BG, fg=FG_TEXT, **extra)
+        label.pack(padx=40, pady=40)
+        self._placeholder_label = label
+
+    def _add_button(self, parent, led_idx, text, width, height, color_hex, x, y):
+        """Create, place and register one LED button. Registration is a
+        list per index because the keyboard can render one LED as several
+        buttons (a template placing the same name more than once)."""
+        btn = RoundedKeyButton(
+            parent, text=text, width=width, height=height,
+            bg_color=KEY_BODY_COLOR, fg_color=color_hex,
+            command=lambda idx=led_idx: self._handle_click(idx),
+        )
+        btn.place(x=x, y=y)
+        self.buttons_by_index.setdefault(led_idx, []).append(btn)
+        return btn
+
+    def _handle_click(self, led_idx):
+        if self.enabled:
+            self.on_click(led_idx)
+
+    def set_key_color(self, led_idx, hex_color):
+        for btn in self.buttons_by_index.get(led_idx, []):
+            btn.set_colors(KEY_BODY_COLOR, hex_color)
+
+    def set_all_colors(self, hex_color):
+        for buttons in self.buttons_by_index.values():
+            for btn in buttons:
+                btn.set_colors(KEY_BODY_COLOR, hex_color)
+
+    def set_enabled(self, enabled):
+        self.enabled = enabled
+
+
+class KeyboardGridFrame(DeviceLedFrame):
     """Renders the keyboard as three independent Tkinter column frames --
     main keyboard block, nav/function cluster, numpad/media (see the three
     LAYOUT_TEMPLATEs above) -- rather than one grid of absolutely-
@@ -453,13 +516,8 @@ class KeyboardGridFrame(tk.Frame):
 
     COLUMN_GAP = 16
 
-    def __init__(self, master, on_key_click):
-        super().__init__(master, bg=SEPARATOR_BG)
-        self.on_key_click = on_key_click
-        self.buttons_by_index = {}
-        self.enabled = True
-        self._placeholder_label = None
-
+    def __init__(self, master, on_click):
+        super().__init__(master, on_click)
         self.main_col = tk.Frame(self, bg=SEPARATOR_BG)
         self.nav_col = tk.Frame(self, bg=SEPARATOR_BG)
         self.numpad_col = tk.Frame(self, bg=SEPARATOR_BG)
@@ -475,13 +533,6 @@ class KeyboardGridFrame(tk.Frame):
             self._placeholder_label.destroy()
             self._placeholder_label = None
         self.buttons_by_index = {}
-
-    def build_placeholder(self, message):
-        self._clear()
-        label = tk.Label(self, text=message, justify="center", anchor="center",
-                          bg=SEPARATOR_BG, fg=FG_TEXT)
-        label.pack(padx=40, pady=40)
-        self._placeholder_label = label
 
     def build_from_device(self, device):
         self._clear()
@@ -534,60 +585,28 @@ class KeyboardGridFrame(tk.Frame):
 
     def _make_key_button(self, parent, x, y, width, height, led_idx, device):
         led = device.leds[led_idx]
-        name = keyboard_key_label(led.name.removeprefix("Key: "))
-        color_hex = rgbcolor_to_hex(led.colors[0])
-        btn = RoundedKeyButton(
-            parent, text=name, width=width, height=height, bg_color=KEY_BODY_COLOR,
-            fg_color=color_hex,
-            command=lambda idx=led_idx: self._handle_click(idx),
+        self._add_button(
+            parent, led_idx, keyboard_key_label(led.name.removeprefix("Key: ")),
+            width, height, rgbcolor_to_hex(led.colors[0]), x, y,
         )
-        btn.place(x=x, y=y)
-        self.buttons_by_index.setdefault(led_idx, []).append(btn)
-
-    def _handle_click(self, led_idx):
-        if not self.enabled:
-            return
-        self.on_key_click(led_idx)
-
-    def set_key_color(self, led_idx, hex_color):
-        for btn in self.buttons_by_index.get(led_idx, []):
-            btn.set_colors(KEY_BODY_COLOR, hex_color)
-
-    def set_all_colors(self, hex_color):
-        for buttons in self.buttons_by_index.values():
-            for btn in buttons:
-                btn.set_colors(KEY_BODY_COLOR, hex_color)
-
-    def set_enabled(self, enabled):
-        self.enabled = enabled
 
 
-class MouseZoneFrame(tk.Frame):
-    """Same public API as KeyboardGridFrame (build_placeholder,
-    build_from_device, set_key_color, set_all_colors, set_enabled) so App
-    can drive either through identical code, but laid out as a simple
-    vertical stack of zone buttons -- a mouse has a handful of named zones
-    (Logo, Scroll Wheel, Buttons, ...), not a dense key matrix, so it needs
-    no LAYOUT_TEMPLATE-style position table.
+class MouseZoneFrame(DeviceLedFrame):
+    """Same public API as KeyboardGridFrame (see DeviceLedFrame) so App can
+    drive either through identical code, but laid out as a simple vertical
+    stack of zone buttons -- a mouse has a handful of named zones (Logo,
+    Scroll Wheel, Buttons, ...), not a dense key matrix, so it needs no
+    LAYOUT_TEMPLATE-style position table.
     """
 
-    def __init__(self, master, on_zone_click):
-        super().__init__(master, bg=SEPARATOR_BG)
-        self.on_zone_click = on_zone_click
-        self.buttons_by_index = {}
-        self.enabled = True
+    PLACEHOLDER_WRAPLENGTH = 400
 
     def _clear(self):
         for child in self.winfo_children():
             child.destroy()
         self.buttons_by_index = {}
+        self._placeholder_label = None
         self.configure(width=0, height=0)
-
-    def build_placeholder(self, message):
-        self._clear()
-        label = tk.Label(self, text=message, justify="center", anchor="center",
-                          bg=SEPARATOR_BG, fg=FG_TEXT, wraplength=400)
-        label.grid(row=0, column=0, padx=40, pady=40)
 
     def build_from_device(self, device):
         self._clear()
@@ -598,40 +617,19 @@ class MouseZoneFrame(tk.Frame):
         y = 0
         max_x = 0
         for idx, led in enumerate(device.leds):
-            color_hex = rgbcolor_to_hex(led.colors[0])
             label = mouse_zone_label(led.name)
             width = max(
                 RoundedKeyButton._measure(label, 11) + MOUSE_ZONE_TEXT_PADDING,
                 MOUSE_ZONE_MIN_WIDTH,
             )
-            btn = RoundedKeyButton(
-                self, text=label, width=width, height=MOUSE_ZONE_HEIGHT,
-                bg_color=KEY_BODY_COLOR, fg_color=color_hex,
-                command=lambda i=idx: self._handle_click(i),
+            self._add_button(
+                self, idx, label, width, MOUSE_ZONE_HEIGHT,
+                rgbcolor_to_hex(led.colors[0]), 0, y,
             )
-            btn.place(x=0, y=y)
-            self.buttons_by_index.setdefault(idx, []).append(btn)
             max_x = max(max_x, width)
             y += MOUSE_ZONE_HEIGHT + MOUSE_ZONE_GAP
 
         self.configure(width=max_x, height=y)
-
-    def _handle_click(self, led_idx):
-        if not self.enabled:
-            return
-        self.on_zone_click(led_idx)
-
-    def set_key_color(self, led_idx, hex_color):
-        for btn in self.buttons_by_index.get(led_idx, []):
-            btn.set_colors(KEY_BODY_COLOR, hex_color)
-
-    def set_all_colors(self, hex_color):
-        for buttons in self.buttons_by_index.values():
-            for btn in buttons:
-                btn.set_colors(KEY_BODY_COLOR, hex_color)
-
-    def set_enabled(self, enabled):
-        self.enabled = enabled
 
 
 MACRO_TYPE_NONE = "None"
@@ -644,7 +642,65 @@ MACRO_TYPES = [MACRO_TYPE_NONE, MACRO_TYPE_KEYS, MACRO_TYPE_COMMAND]
 MACRO_ACTION_BUTTON_WIDTH = 8
 
 
-class MacroRecorderDialog(tk.Toplevel):
+class ModalDialog(tk.Toplevel):
+    """Shared shape for this app's modal dialogs: dark-themed, fixed size,
+    modal grab, and a standard button row. `.result` is left None on
+    Cancel/window-close and set by the subclass's _ok().
+
+    Subclasses set TITLE (and optionally CONFIRM_LABEL / EXTRA_BUTTONS),
+    build their own widgets in build_body(), and implement _ok().
+    Constructor kwargs are forwarded straight to build_body(), since a
+    Toplevel has to exist before its contents can be built.
+    """
+
+    TITLE = ""
+    CONFIRM_LABEL = "OK"
+    EXTRA_BUTTONS = ()  # (label, method name) pairs, shown left of Cancel
+
+    def __init__(self, master, **body_kwargs):
+        super().__init__(master)
+        self.title(self.TITLE)
+        self.configure(bg=APP_BG)
+        self.resizable(False, False)
+        self.result = None
+
+        self.build_body(**body_kwargs)
+
+        btns = ttk.Frame(self)
+        btns.pack(pady=(8, 16))
+        for label, handler in self.EXTRA_BUTTONS:
+            ttk.Button(btns, text=label, command=getattr(self, handler)).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="left", padx=4)
+        ttk.Button(btns, text=self.CONFIRM_LABEL, command=self._ok).pack(side="left", padx=4)
+
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.transient(master)
+        self.grab_set()
+
+    def build_body(self):
+        raise NotImplementedError
+
+    def _entry(self, textvariable, select_all=False, **kwargs):
+        """Entry that focuses itself and confirms on Return -- the shape
+        every text-input dialog here uses."""
+        entry = ttk.Entry(self, textvariable=textvariable, **kwargs)
+        entry.pack(padx=20, pady=4)
+        entry.icursor("end")
+        if select_all:
+            entry.select_range(0, "end")
+        entry.focus_set()
+        entry.bind("<Return>", lambda _e: self._ok())
+        return entry
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+    def _ok(self):
+        raise NotImplementedError
+
+
+class MacroRecorderDialog(ModalDialog):
     """Modal recorder: every key pressed while this dialog is open is
     captured. Keys held down together form one "chord" step; releasing
     back to nothing ends that step and starts listening for the next one
@@ -653,14 +709,18 @@ class MacroRecorderDialog(tk.Toplevel):
     sequence on Done, leaves it None on Cancel/close.
     """
 
-    def __init__(self, master, initial_sequence=None):
-        super().__init__(master)
-        self.title("Record Macro")
-        self.configure(bg=APP_BG)
-        self.resizable(False, False)
+    TITLE = "Record Macro"
+    CONFIRM_LABEL = "Done"
+    EXTRA_BUTTONS = (("Clear", "_clear"),)
 
+    def __init__(self, master, initial_sequence=None):
+        super().__init__(master, initial_sequence=initial_sequence)
+        self.bind("<KeyPress>", self._on_key_press)
+        self.bind("<KeyRelease>", self._on_key_release)
+        self.focus_set()
+
+    def build_body(self, initial_sequence=None):
         self.sequence = [list(chord) for chord in (initial_sequence or [])]
-        self.result = None
         self._held = set()
         self._chord_accum = set()
 
@@ -671,24 +731,13 @@ class MacroRecorderDialog(tk.Toplevel):
             justify="center",
         ).pack(padx=20, pady=(16, 8))
 
-        self.preview_var = tk.StringVar(value=format_sequence(self.sequence) or "(nothing recorded yet)")
+        self.preview_var = tk.StringVar(value=self._preview_text())
         ttk.Label(self, textvariable=self.preview_var, wraplength=360, justify="center").pack(
             padx=20, pady=4
         )
 
-        btns = ttk.Frame(self)
-        btns.pack(pady=(8, 16))
-        ttk.Button(btns, text="Clear", command=self._clear).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="left", padx=4)
-        ttk.Button(btns, text="Done", command=self._done).pack(side="left", padx=4)
-
-        self.bind("<KeyPress>", self._on_key_press)
-        self.bind("<KeyRelease>", self._on_key_release)
-        self.protocol("WM_DELETE_WINDOW", self._cancel)
-
-        self.transient(master)
-        self.grab_set()
-        self.focus_set()
+    def _preview_text(self):
+        return format_sequence(self.sequence) or "(nothing recorded yet)"
 
     def _on_key_press(self, event):
         self._held.add(event.keysym)
@@ -699,23 +748,19 @@ class MacroRecorderDialog(tk.Toplevel):
         if not self._held and self._chord_accum:
             self.sequence.append(sorted(self._chord_accum))
             self._chord_accum = set()
-            self.preview_var.set(format_sequence(self.sequence) or "(nothing recorded yet)")
+            self.preview_var.set(self._preview_text())
 
     def _clear(self):
         self.sequence = []
         self._chord_accum = set()
-        self.preview_var.set("(nothing recorded yet)")
+        self.preview_var.set(self._preview_text())
 
-    def _cancel(self):
-        self.result = None
-        self.destroy()
-
-    def _done(self):
+    def _ok(self):
         self.result = self.sequence
         self.destroy()
 
 
-class CommandEditDialog(tk.Toplevel):
+class CommandEditDialog(ModalDialog):
     """Modal single-line editor for a macro button's shell command --
     mirrors MacroRecorderDialog's shape (same styling, same
     Cancel/confirm pattern) so editing a command feels like the same kind
@@ -723,39 +768,61 @@ class CommandEditDialog(tk.Toplevel):
     .result to the entered text on OK, leaves it None on Cancel/close.
     """
 
+    TITLE = "Edit Command"
+
     def __init__(self, master, initial_command=""):
-        super().__init__(master)
-        self.title("Edit Command")
-        self.configure(bg=APP_BG)
-        self.resizable(False, False)
+        super().__init__(master, initial_command=initial_command)
 
-        self.result = None
-
+    def build_body(self, initial_command=""):
         ttk.Label(self, text="Shell command to run:").pack(padx=20, pady=(16, 8))
-
         self.command_var = tk.StringVar(value=initial_command)
-        entry = ttk.Entry(self, textvariable=self.command_var, width=48)
-        entry.pack(padx=20, pady=4)
-        entry.icursor("end")
-        entry.focus_set()
-        entry.bind("<Return>", lambda _e: self._ok())
-
-        btns = ttk.Frame(self)
-        btns.pack(pady=(8, 16))
-        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="left", padx=4)
-        ttk.Button(btns, text="OK", command=self._ok).pack(side="left", padx=4)
-
-        self.protocol("WM_DELETE_WINDOW", self._cancel)
-
-        self.transient(master)
-        self.grab_set()
-
-    def _cancel(self):
-        self.result = None
-        self.destroy()
+        self._entry(self.command_var, width=48)
 
     def _ok(self):
         self.result = self.command_var.get().strip()
+        self.destroy()
+
+
+class ServiceRefreshRateDialog(ModalDialog):
+    """Modal editor for service_refresh_rate_seconds -- same shape as
+    CommandEditDialog. Sets .result to the entered int on OK, None on
+    Cancel/close/invalid input.
+    """
+
+    TITLE = "Service Refresh Rate on Initialization"
+
+    def __init__(self, master, initial_seconds):
+        super().__init__(master, initial_seconds=initial_seconds)
+
+    def build_body(self, initial_seconds=0):
+        ttk.Label(
+            self, text="Seconds between each of 3 restart+re-push cycles\n"
+                        "openrgb-corsairmanager automatically runs at boot\n"
+                        "(gives the K70's firmware multiple chances to\n"
+                        "settle and actually apply the handoff):",
+            justify="left",
+        ).pack(padx=20, pady=(16, 8))
+
+        self.seconds_var = tk.StringVar(value=str(initial_seconds))
+        self._entry(self.seconds_var, select_all=True, width=8, justify="center")
+
+        ttk.Label(
+            self, text="Takes effect on the next boot -- no restart needed now,\n"
+                        "as long as setup/setup_corsairmanager.sh has been run\n"
+                        "at least once since this setting was added.",
+            justify="left", foreground="#888888",
+        ).pack(padx=20, pady=(4, 0))
+
+    def _ok(self):
+        try:
+            value = int(self.seconds_var.get().strip())
+        except ValueError:
+            messagebox.showerror(self.TITLE, "Enter a whole number of seconds.")
+            return
+        if value < 0:
+            messagebox.showerror(self.TITLE, "Value can't be negative.")
+            return
+        self.result = value
         self.destroy()
 
 
@@ -1029,7 +1096,27 @@ class App(tk.Tk):
         self.profiles_menu.add_separator()
         menubar.add_cascade(label="Profiles", menu=self.profiles_menu)
 
+        settings_menu = self._make_menu(menubar)
+        settings_menu.add_command(
+            label="Service Refresh Rate on Initialization...",
+            command=self.edit_service_refresh_rate,
+        )
+        menubar.add_cascade(label="Settings", menu=settings_menu)
+
         self.config(menu=menubar)
+
+    def edit_service_refresh_rate(self):
+        current = self.settings_store.load().get(
+            "service_refresh_rate_seconds", DEFAULT_SERVICE_REFRESH_RATE_SECONDS
+        )
+        dialog = ServiceRefreshRateDialog(self, current)
+        self.wait_window(dialog)
+        if dialog.result is None:
+            return
+        settings = self.settings_store.load()
+        settings["service_refresh_rate_seconds"] = dialog.result
+        self.settings_store.save(settings)
+        self.status_var.set(f"● Service refresh rate set to {dialog.result}s")
 
     def _rebuild_profiles_menu(self):
         self.profiles_menu.delete(2, "end")
@@ -1134,7 +1221,7 @@ class App(tk.Tk):
         self.keyboard_rgb_frame = ttk.Frame(self.keyboard_notebook)
         self._build_rgb_controls(self.keyboard_rgb_frame, "keyboard")
         keyboard_grid = KeyboardGridFrame(
-            self.keyboard_rgb_frame, on_key_click=lambda idx: self.paint_key("keyboard", idx)
+            self.keyboard_rgb_frame, on_click=lambda idx: self.paint_key("keyboard", idx)
         )
         keyboard_grid.pack(padx=10, pady=10, anchor="nw")
         self.keyboard_notebook.add(self.keyboard_rgb_frame, text="RGB")
@@ -1156,11 +1243,13 @@ class App(tk.Tk):
         self.mouse_rgb_frame = ttk.Frame(self.mouse_notebook)
         self._build_rgb_controls(self.mouse_rgb_frame, "mouse")
         mouse_zones = MouseZoneFrame(
-            self.mouse_rgb_frame, on_zone_click=lambda idx: self.paint_key("mouse", idx)
+            self.mouse_rgb_frame, on_click=lambda idx: self.paint_key("mouse", idx)
         )
         mouse_zones.pack(padx=10, pady=10, anchor="nw")
         self.mouse_notebook.add(self.mouse_rgb_frame, text="RGB")
         self.tabs["mouse"].frame = mouse_zones
+
+        self.settings_store = SettingsStore()
 
         self.mouse_macros_frame = ttk.Frame(self.mouse_notebook)
         self.macro_store = MacroStore()
@@ -1362,6 +1451,30 @@ class App(tk.Tk):
 
     # ---- profiles --------------------------------------------------
 
+    def _ask_profile_name(self, title, existing, kind_label):
+        """Prompt for a profile name, handling cancel / empty / overwrite
+        confirmation. Returns the name, or None if the user backed out at
+        any of those points. Shared by RGB and macro profile saving."""
+        name = simpledialog.askstring(title, "Profile name:", parent=self)
+        if name is None:
+            return None
+        name = name.strip()
+        if not name:
+            return None
+        if name in existing and not messagebox.askyesno(
+            "Overwrite Profile",
+            f'A {kind_label} named "{name}" already exists. Overwrite it?',
+            parent=self,
+        ):
+            return None
+        return name
+
+    def _confirm_profile_delete(self, name, kind_label):
+        return messagebox.askyesno(
+            "Delete Profile", f'Delete {kind_label} "{name}"? This cannot be undone.',
+            parent=self,
+        )
+
     def save_profile(self):
         if self.active_kind == "macros":
             self._save_macro_profile()
@@ -1370,18 +1483,8 @@ class App(tk.Tk):
         if tab is None:
             self.status_var.set("● Select the Keyboard or Mouse tab to save a profile")
             return
-        name = simpledialog.askstring(
-            "Save Profile", "Profile name:", parent=self
-        )
+        name = self._ask_profile_name("Save Profile", tab.profiles, "profile")
         if name is None:
-            return
-        name = name.strip()
-        if not name:
-            return
-        if name in tab.profiles and not messagebox.askyesno(
-            "Overwrite Profile", f'A profile named "{name}" already exists. Overwrite it?',
-            parent=self,
-        ):
             return
         tab.profiles[name] = {"leds": dict(tab.led_colors)}
         tab.profile_store.save(tab.profiles)
@@ -1394,12 +1497,7 @@ class App(tk.Tk):
             self._delete_macro_profile(name)
             return
         tab = self._active_tab()
-        if name not in tab.profiles:
-            return
-        if not messagebox.askyesno(
-            "Delete Profile", f'Delete profile "{name}"? This cannot be undone.',
-            parent=self,
-        ):
+        if name not in tab.profiles or not self._confirm_profile_delete(name, "profile"):
             return
         del tab.profiles[name]
         tab.profile_store.save(tab.profiles)
@@ -1444,18 +1542,10 @@ class App(tk.Tk):
     # device/led_colors/current_color_hex involved on this tab at all.
 
     def _save_macro_profile(self):
-        name = simpledialog.askstring(
-            "Save Macro Profile", "Profile name:", parent=self
+        name = self._ask_profile_name(
+            "Save Macro Profile", self.macro_profiles, "macro profile"
         )
         if name is None:
-            return
-        name = name.strip()
-        if not name:
-            return
-        if name in self.macro_profiles and not messagebox.askyesno(
-            "Overwrite Profile", f'A macro profile named "{name}" already exists. Overwrite it?',
-            parent=self,
-        ):
             return
         self.macro_profiles[name] = self.macro_frame.export_config()
         self.macro_profile_store.save(self.macro_profiles)
@@ -1463,11 +1553,8 @@ class App(tk.Tk):
         self.status_var.set(f'● Saved macro profile "{name}"')
 
     def _delete_macro_profile(self, name):
-        if name not in self.macro_profiles:
-            return
-        if not messagebox.askyesno(
-            "Delete Profile", f'Delete macro profile "{name}"? This cannot be undone.',
-            parent=self,
+        if name not in self.macro_profiles or not self._confirm_profile_delete(
+            name, "macro profile"
         ):
             return
         del self.macro_profiles[name]

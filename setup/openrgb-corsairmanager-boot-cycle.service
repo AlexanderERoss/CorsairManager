@@ -1,0 +1,6 @@
+[Unit]
+Description=Cycle openrgb-corsairmanager restart+re-push 3 times at boot (Service Refresh Rate on Initialization)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/corsair-boot-restart-cycle.sh
