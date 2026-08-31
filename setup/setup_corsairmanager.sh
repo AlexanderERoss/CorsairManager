@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -e
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(dirname "$DIR")"
 
 if ! id -u corsairmanager >/dev/null 2>&1; then
     sudo useradd --system --no-create-home --shell /usr/sbin/nologin corsairmanager
@@ -30,3 +31,32 @@ sudo systemctl status openrgb-corsairmanager.service --no-pager
 # leave the keyboard/mouse dark every time it's run. Runs as the desktop
 # user (not root) so it reads ~/.config/corsairsettings naturally.
 "$DIR/../.venv/bin/python3" "$DIR/../corsair_reassert.py"
+
+# GNOME application launcher (desktop-user scoped, no sudo needed -- this
+# runs corsair_settings.py, not the root-owned corsairmanager service, so
+# it belongs in the user's own applications, not a system one).
+# __PROJECT_DIR__ is substituted the same way setup_mousemacros.sh does it
+# for corsairmousemacros.service, since Exec= needs an absolute path (a
+# .desktop file has no working directory of its own to resolve a relative
+# one against).
+#
+# Icon: setup/corsair-settings.svg is the editable source -- edit that file
+# (or replace it wholesale, same filename) to reskin it. It's installed as
+# a PNG (setup/corsair-settings.png, generated FROM the SVG's design, kept
+# in sync by hand) rather than the SVG itself, though: confirmed 2026-09-01
+# this system's gdk-pixbuf has a broken SVG loader (present, registered in
+# its own loaders.cache, dlopen succeeds -- and GdkPixbuf.Pixbuf still
+# can't decode any SVG, including this one). Installing the SVG left the
+# launcher with no visible icon at all. PNG sidesteps that renderer
+# entirely. If you edit corsair-settings.svg, regenerate the PNG to match
+# (any SVG-to-PNG path outside gdk-pixbuf works, e.g. a browser screenshot,
+# or fix the system loader first -- `sudo apt install --reinstall
+# librsvg2-common libgdk-pixbuf-2.0-0` is the standard remedy, untested
+# here since it needs sudo) before re-running this script.
+mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/128x128/apps"
+install -m 644 "$DIR/corsair-settings.png" "$HOME/.local/share/icons/hicolor/128x128/apps/corsair-settings.png"
+sed "s|__PROJECT_DIR__|$PROJECT_DIR|g" "$DIR/corsair-settings.desktop" > "$HOME/.local/share/applications/corsair-settings.desktop"
+chmod +x "$PROJECT_DIR/CorsairSettings.sh"
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+gtk-update-icon-cache "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+echo "Installed 'Corsair Settings' to the GNOME application launcher."

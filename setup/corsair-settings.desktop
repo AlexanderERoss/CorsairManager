@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Corsair Settings
+Comment=RGB lighting and numberpad macros for the Corsair K70/Scimitar
+Exec=__PROJECT_DIR__/CorsairSettings.sh
+Icon=corsair-settings
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupNotify=true
