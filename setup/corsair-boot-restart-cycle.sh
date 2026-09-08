@@ -29,9 +29,16 @@
 #
 # Hardcoded to this project's one desktop user, same as everywhere else in
 # this single-machine setup -- not meant to generalize to multiple users.
+# __PROJECT_DIR__ is substituted by setup_corsairmanager.sh at install time
+# (same convention as corsairmousemacros.service / corsair-settings.desktop)
+# rather than hardcoded here directly -- this file previously hardcoded the
+# project path outright, which silently broke the boot-time color re-push
+# (though not the restarts themselves, since those don't touch this path)
+# the first time the project directory was ever moved, since nothing else
+# updates a plain hardcoded string. Confirmed 2026-09-08.
 SETTINGS_FILE="/home/aer/.config/corsairsettings/settings.json"
-VENV_PYTHON="/home/aer/Code/UbuntuApplications/CorsairSettings/.venv/bin/python3"
-PROJECT_DIR="/home/aer/Code/UbuntuApplications/CorsairSettings"
+VENV_PYTHON="__PROJECT_DIR__/.venv/bin/python3"
+PROJECT_DIR="__PROJECT_DIR__"
 DEFAULT_RATE=8
 
 RATE=$(/usr/bin/python3 -c "

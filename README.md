@@ -41,21 +41,21 @@ make -j"$(nproc)"
 cp openrgb ../openrgb-corsairmanager
 cd ../..
 
-# 6. Install the service, udev rule, and isolated system account
-setup/setup_corsairmanager.sh
-
-# 7. Replug the keyboard and/or mouse so the new udev rules actually apply
-#    (skip whichever wasn't plugged in yet)
-
-# 8. Python side
+# 6. Python side -- needs to exist before step 7, which uses it
 python3 -m venv .venv
 .venv/bin/pip install openrgb-python
 
-# 9. Install the numberpad macro daemon (udev rule + systemd --user service)
-#    -- optional, only needed if you want the macro buttons remapped
-setup/setup_mousemacros.sh
+# 7. Install everything: the RGB service/udev/isolated account/boot-cycle
+#    timer, the numberpad macro daemon/udev/ydotool, and the GNOME
+#    application launcher. One idempotent script, safe to re-run any time
+#    (e.g. after moving the project directory, or to pick up a change to
+#    any installed file).
+setup/setup.sh
 
-# 10. Run it
+# 8. Replug the keyboard and/or mouse so the new udev rules actually apply
+#    (skip whichever wasn't plugged in yet)
+
+# 9. Run it (or use the GNOME launcher setup/setup.sh just installed)
 .venv/bin/python3 corsair_settings.py
 ```
 
@@ -181,7 +181,7 @@ files in this repo:
    live animated effects (Direct mode) run smoothly.
 
 The build output lands at `setup/openrgb-corsairmanager` (what
-`setup_corsairmanager.sh` installs). Neither that binary nor the
+`setup/setup.sh` installs). Neither that binary nor the
 `setup/openrgb-source/` tree it's built from is committed to this repo
 (both are gitignored) — the fork's commit history above is the source of
 truth, and the Installation steps rebuild the binary fresh from a clone
@@ -264,10 +264,10 @@ discovered. Instead:
   from it) that must not be added to the isolated RGB-only account — see
   "Security isolation" above. `ydotool` needs its own grant too — desktop-
   user membership in the `input` group (for `/dev/uinput`) and its
-  `ydotoold` background service, both set up by `setup/setup_mousemacros.sh`
+  `ydotoold` background service, both set up by `setup/setup.sh`
   (ships as part of the `ydotool` package itself, not this project).
 - **`setup/corsairmousemacros.service`**, installed as a `systemd --user`
-  unit by `setup/setup_mousemacros.sh`, runs the daemon as your desktop
+  unit by `setup/setup.sh`, runs the daemon as your desktop
   user because it needs your session (`DISPLAY`, for command macros that
   open GUI apps) and uinput access to act as you — a system account like
   `corsairmanager` couldn't do this even if it were the right place for it.
@@ -385,7 +385,8 @@ mouse_macros_daemon.py                 Reads raw numberpad button state, fires c
 corsair_reassert.py                    Shared reassert_handoff() helper -- imported by
                                         setup/corsair-boot-restart-cycle.sh, not run as a service itself
 setup/
-  setup_corsairmanager.sh              Idempotent installer for the RGB service/user/udev rule/boot-cycle timer
+  setup.sh                             Single idempotent installer: RGB service/user/udev/boot-cycle timer,
+                                        macro daemon/udev/ydotool, and the GNOME application launcher
   openrgb-corsairmanager               Built binary (gitignored; produced by Installation step 5)
   openrgb-corsairmanager.service       systemd unit (hardened, isolated account)
   openrgb-corsairmanager-boot-cycle.service/.timer
@@ -396,10 +397,12 @@ setup/
   openrgb-source/                      Patched OpenRGB fork source (gitignored; cloned by Installation step 3
                                         from github.com/AlexanderERoss/OpenRGB -- see "The patched OpenRGB
                                         build" above for which commits are this project's patches)
-  setup_mousemacros.sh                 Idempotent installer for the macro daemon service/udev rule
   corsairmousemacros.service           systemd --user unit template (desktop-user-scoped, not corsairmanager)
   63-corsair-mousemacros.rules         udev rule (uaccess grant, by vendor/product/interface match, to
                                         whichever hidraw node is currently the mouse's numberpad interface)
+  corsair-settings.desktop             GNOME launcher entry template
+  corsair-settings.svg / .png          Launcher icon -- .svg is the editable source, .png is what's actually
+                                        installed (see setup.sh's comment on this system's broken SVG loader)
 system_changes.txt                     Log of every change made to the host system
 ```
 
